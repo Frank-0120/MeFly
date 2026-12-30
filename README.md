@@ -1,6 +1,26 @@
 # MeFly
 
+<p align="center">
+  <img src="docs/assets/app-icon.png" width="128" height="128" alt="MeFly 图标">
+</p>
+<h1 align="center">MeFly</h1>
+<p align="center">集音乐、影视、小说、书影、相册、笔记与视频解析于一体的安卓多功能工具箱</p>
+
 MeFly 是一个集音乐、影视、小说、去水印等功能于一体的安卓多功能工具箱，一个 App 搞定日常娱乐需求。
+
+## 应用截图
+
+<p align="center">
+  <img src="docs/screenshots/01-home.png" width="190" alt="首页">
+  <img src="docs/screenshots/02-music.png" width="190" alt="音乐">
+  <img src="docs/screenshots/03-drama.png" width="190" alt="追剧">
+  <img src="docs/screenshots/04-novel.png" width="190" alt="看小说">
+</p>
+<p align="center">
+  <img src="docs/screenshots/05-library.png" width="190" alt="书影">
+  <img src="docs/screenshots/06-album.png" width="190" alt="相册">
+  <img src="docs/screenshots/07-notes.png" width="190" alt="笔记">
+</p>
 
 
 ## 下载安装
@@ -38,6 +58,10 @@ MeFly 是一个集音乐、影视、小说、去水印等功能于一体的安�
 ## 开发者
 
 周泽农
+
+## 免责声明
+
+本软件的第三方插件、及其所产生的数据与本软件无关，请合理合法使用，可能产生的版权数据请及时删除。
 
 ## 开源许可
 
