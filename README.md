@@ -66,19 +66,7 @@
 
 > 公开版**不内置**任何音乐插件源和小说书源，需要的源请在 App 内自行添加。各类源的添加方法见 App 内 **设置 → 其他 → 使用手册**。
 > 
-## 应用截图（低版本UI界面，现已优化调整）
 
-<p align="center">
-  <img src="docs/screenshots/01-home.png" width="190" alt="首页">
-  <img src="docs/screenshots/02-music.png" width="190" alt="音乐">
-  <img src="docs/screenshots/03-drama.png" width="190" alt="追剧">
-  <img src="docs/screenshots/04-novel.png" width="190" alt="看小说">
-</p>
-<p align="center">
-  <img src="docs/screenshots/05-library.png" width="190" alt="书影">
-  <img src="docs/screenshots/06-album.png" width="190" alt="相册">
-  <img src="docs/screenshots/07-notes.png" width="190" alt="笔记">
-</p>
 
 ## 更新日志
 
@@ -94,6 +82,7 @@
 ## 开发者
 
 周泽农
+这是我自己用的软件，觉得挺好用就开源给大家了，已经移除软件内置的链接，需要的可以自己添加导入，所以造成的一切版权问题与我无关，请合理合法使用，产生的版权数据请及时删除。并且该软件完全免费，并且无广告，加载快，如果用人用于收费，盈利，商用请举报，如果你有什么好的建议可以提交给我，我可以增加一些模块或者定制一些好的功能。在此感谢猫头鹰，他的音乐功能被我借鉴，并添加了追剧，小说等各种模块。
 
 ## 免责声明
 
