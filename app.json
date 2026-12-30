@@ -1,0 +1,10 @@
+{
+  "name": "MeFly",
+  "displayName": "MeFly",
+  "plugins": [
+    "expo-image",
+    "expo-sharing",
+    "expo-splash-screen"
+  ]
+}
+
