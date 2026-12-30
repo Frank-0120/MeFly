@@ -40,7 +40,6 @@
 </p>
 <p align="center">
   <img src="docs/screenshots/05-library.jpg" width="190" alt="书影">
-  <img src="docs/screenshots/06-album.jpg" width="190" alt="相册">
   <img src="docs/screenshots/07-notes.jpg" width="190" alt="笔记">
   <img src="docs/screenshots/08-resolve.jpg" width="190" alt="视频解析">
 </p>
