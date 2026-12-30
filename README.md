@@ -4,7 +4,7 @@ MeFly 是一个集音乐、影视、小说、去水印等功能于一体的安�
 
 ## 下载安装
 
-前往 [Releases](../../releases/latest) 下载最新版 APK：
+前往 [发布](../../releases/latest) 下载最新版 APK：
 
 - 最新版本：**v3.7.1**
 - 安装包：`MeFly-3.7.1-arm64-v8a.apk`
@@ -25,13 +25,10 @@ MeFly 是一个集音乐、影视、小说、去水印等功能于一体的安�
 
 - 做出了一些细微调整
 
-### v3.7.0
-
-- 修复了已知的 bug
 
 ## 问题反馈
 
-遇到问题或有功能建议，欢迎到 [Issues](../../issues) 反馈。
+遇到问题或有功能建议，欢迎到 [问题](../../issues) 反馈。
 
 ## 开发者
 
@@ -39,4 +36,4 @@ MeFly 是一个集音乐、影视、小说、去水印等功能于一体的安�
 
 ## 开源许可
 
-本项目基于 [MusicFree](https://github.com/maotoumao/MusicFree) 1.0.2（作者：猫头猫）修改而来，依据 **AGPL-3.0** 协议开源，详见 [LICENSE](LICENSE)。
+本项目的"音乐模块"基于 [MusicFree](https://github.com/maotoumao/MusicFree) 1.0.2（作者：猫头猫）修改而来，依据 **AGPL-3.0** 协议开源，详见 [LICENSE](LICENSE),感谢作者❤。
