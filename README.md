@@ -2,6 +2,8 @@
 
 MeFly 是一个集音乐、影视、小说、去水印等功能于一体的安卓多功能工具箱，一个 App 搞定日常娱乐需求。
 
+> 📦 **源分享（音乐插件 / 追剧源 / 去水印脚本 / 小说书源）**：[点击查看 →](https://github.com/frank-fuck/MeFly-Sources)
+
 ## 下载安装
 
 前往 [发布](../../releases/latest) 下载最新版 APK：
