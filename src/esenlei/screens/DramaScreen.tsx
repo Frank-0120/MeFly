@@ -13,6 +13,7 @@ import {
     useWindowDimensions,
     View,
 } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { formatShortDuration } from '../bili';
@@ -1432,6 +1433,7 @@ function DramaDetailModal({
     return (
         <Modal visible={visible} transparent animationType="slide" onRequestClose={closeDetail}>
             {visible ? (
+                <GestureHandlerRootView style={{ flex: 1 }}>
                 <View style={{ flex: 1, backgroundColor: p.bg }}>
                     {p.screenBg === 'transparent' ? <SceneBackdrop /> : null}
                 <SafeAreaView style={{ flex: 1, backgroundColor: 'transparent' }} edges={['top', 'bottom']}>
@@ -1443,30 +1445,30 @@ function DramaDetailModal({
                         <View style={{ width: 38 }} />
                     </View>
 
-                    <View style={{ flex: 1, paddingHorizontal: 18 }}>
-                        <View style={[styles.inlinePlayerWrap, { backgroundColor: p.surface2, ...shadowFor(p) }]}>
+                    {/* 方案 B：画面通栏 16:9 贴边，顶部栏在画面之上，标题/简介/选集保持 18dp 边距 */}
+                    <View style={[styles.inlinePlayerWrap, { backgroundColor: '#07090D' }]}>
                             {loading ? (
                                 <View style={styles.inlineState}>
-                                    <ActivityIndicator color={p.muted} />
-                                    <T size={11.5} color={p.muted} style={{ marginTop: 7 }}>正在获取详情…</T>
+                                    <ActivityIndicator color="rgba(255,255,255,0.82)" />
+                                    <T size={11.5} color="rgba(255,255,255,0.68)" style={{ marginTop: 7 }}>正在获取详情…</T>
                                 </View>
                             ) : error || !shown || !source ? (
                                 <View style={styles.inlineState}>
-                                    <T size={12} color={p.muted} style={{ textAlign: 'center', lineHeight: 18 }}>
+                                    <T size={12} color="rgba(255,255,255,0.68)" style={{ textAlign: 'center', lineHeight: 18 }}>
                                         {error || '详情加载失败'}
                                     </T>
                                     <View style={{ flexDirection: 'row', gap: 8, marginTop: 9 }}>
                                         <Pressable onPress={onRetry} style={[styles.retryBtn, { backgroundColor: p.ink }]}>
                                             <T size={11.5} weight={700} color={p.bg}>重试</T>
                                         </Pressable>
-                                        <Pressable onPress={onSwitchSource} style={[styles.retryBtn, { backgroundColor: p.card, borderWidth: 1, borderColor: p.cardBorder ?? p.line }]}>
-                                            <T size={11.5} weight={700} color={p.ink2}>换一个源</T>
+                                        <Pressable onPress={onSwitchSource} style={[styles.retryBtn, { backgroundColor: 'rgba(255,255,255,0.14)' }]}>
+                                            <T size={11.5} weight={700} color="#FFFFFF">换一个源</T>
                                         </Pressable>
                                     </View>
                                 </View>
                             ) : activeEp === null ? (
                                 <View style={styles.inlineState}>
-                                    <ActivityIndicator color={p.muted} />
+                                    <ActivityIndicator color="rgba(255,255,255,0.82)" />
                                 </View>
                             ) : (
                                 <DramaInlinePlayer
@@ -1477,8 +1479,9 @@ function DramaDetailModal({
                                     onNextEpisode={() => selectEpisode(activeEp + 1)}
                                 />
                             )}
-                        </View>
+                    </View>
 
+                    <View style={{ flex: 1, paddingHorizontal: 18 }}>
                         <View style={styles.detailTitleRow}>
                             <T
                                 size={20}
@@ -1652,6 +1655,7 @@ function DramaDetailModal({
                     </Modal>
                 </SafeAreaView>
                 </View>
+                </GestureHandlerRootView>
             ) : null}
         </Modal>
     );
@@ -1833,7 +1837,6 @@ const styles = StyleSheet.create({
     inlinePlayerWrap: {
         width: '100%',
         aspectRatio: 16 / 9,
-        borderRadius: 20,
         overflow: 'hidden',
     },
     inlineState: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 18 },

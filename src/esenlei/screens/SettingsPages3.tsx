@@ -309,7 +309,7 @@ export function GeneralSettingsPage({
                 </Group>
 
                 <Group label="其他">
-                    <SettingRow icon="book" iconBg={p.surface2} iconColor={p.ink2} label="使用手册" hint="怎么添加源：音乐插件 / 追剧源 / 小说书源 / 视频解析" onPress={onOpenManual} />
+                    <SettingRow icon="book" iconBg={p.surface2} iconColor={p.ink2} label="使用手册" onPress={onOpenManual} />
                     <SettingRow icon="timer" label="定时关闭" onPress={onOpenTimer} />
                     <SettingRow icon="info" label="关于 MeFly" hint={APP_VERSION_LABEL} onPress={onOpenAbout} last />
                 </Group>
@@ -939,7 +939,8 @@ export function AboutPage({ onBack }: { onBack: () => void }) {
                         iconBg={p.surface2}
                         iconColor={p.ink2}
                         label="提交问题"
-                        hint="遇到问题或想要新功能，到 GitHub Issues 反馈"
+                        hint="遇到问题或想要新功能，到 GitHub 反馈"
+                        hintNumberOfLines={1}
                         onPress={() => void openLink(officialLinks.issues, '打不开 GitHub')}
                     />
                     <SettingRow

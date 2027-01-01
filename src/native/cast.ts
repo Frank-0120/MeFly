@@ -192,3 +192,94 @@ export type {
     CastPhase,
     CastState,
 };
+
+// ---------------- 追剧投屏（只投视频直链） ----------------
+
+export interface VideoCastDevice {
+    udn: string;
+    name: string;
+    manufacturer: string;
+    model: string;
+}
+
+export interface VideoCastState {
+    phase: 'idle' | 'connecting' | 'casting';
+    udn: string;
+    name: string;
+    title: string;
+    url: string;
+    message: string;
+}
+
+const VIDEO_IDLE: VideoCastState = {
+    phase: 'idle',
+    udn: '',
+    name: '',
+    title: '',
+    url: '',
+    message: '',
+};
+
+function toVideoState(e: {
+    state: string;
+    udn: string;
+    name: string;
+    title: string;
+    url: string;
+    message: string;
+}): VideoCastState {
+    const phase =
+        e.state === 'connecting' || e.state === 'casting' ? e.state : 'idle';
+    return {
+        phase,
+        udn: e.udn,
+        name: e.name,
+        title: e.title,
+        url: e.url,
+        message: e.message,
+    };
+}
+
+/** 追剧投屏桥：与音频投放互不影响，电视直接拉取剧集直链 */
+export const nativeVideoCast = {
+    available,
+    startDiscovery: (): void => {
+        if (available) requireNative().startVideoDiscovery();
+    },
+    stopDiscovery: (): void => {
+        if (available) requireNative().stopVideoDiscovery();
+    },
+    castVideo: (
+        udn: string,
+        url: string,
+        title: string,
+        durationSec: number,
+    ): Promise<void> =>
+        available
+            ? requireNative().castVideo(udn, url, title, durationSec)
+            : Promise.reject(
+                  Object.assign(new Error('unavailable'), {
+                      code: 'NOT_READY',
+                  }),
+              ),
+    stop: (): Promise<void> =>
+        available
+            ? requireNative().stopVideoCast()
+            : Promise.resolve(),
+    getState: async (): Promise<VideoCastState> =>
+        available ? toVideoState(await requireNative().getVideoState()) : VIDEO_IDLE,
+    onDevices: (
+        cb: (devices: VideoCastDevice[], searching: boolean) => void,
+    ): Unsubscribe => {
+        if (!available) return noop;
+        const sub = requireNative().onVideoDevices(e =>
+            cb(e.devices, e.searching),
+        );
+        return () => sub.remove();
+    },
+    onState: (cb: (state: VideoCastState) => void): Unsubscribe => {
+        if (!available) return noop;
+        const sub = requireNative().onVideoState(e => cb(toVideoState(e)));
+        return () => sub.remove();
+    },
+};

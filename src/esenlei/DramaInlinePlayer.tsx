@@ -1,7 +1,15 @@
 import { LinearGradient } from 'expo-linear-gradient';
 import { VideoView } from 'expo-video';
-import { useEffect, useRef } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+    ActivityIndicator,
+    PanResponder,
+    Pressable,
+    StyleSheet,
+    useWindowDimensions,
+    View,
+} from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 import { useDramaPlayback } from './DramaPlayback';
 import { Icon } from './icons';
@@ -12,12 +20,92 @@ import type { DramaSource } from './dramaSources';
 
 function fmtTime(sec: number): string {
     const s = Math.max(0, Math.floor(sec || 0));
-    const m = Math.floor(s / 60);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
     const r = s % 60;
-    return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+    const mm = h > 0 ? String(m).padStart(2, '0') : String(m);
+    return h > 0 ? `${h}:${mm}:${String(r).padStart(2, '0')}` : `${mm}:${String(r).padStart(2, '0')}`;
 }
 
-/** 追剧详情页内嵌小窗播放器：与全屏共用 DramaPlayback 的同一个播放器实例 */
+function clamp01(v: number): number {
+    return Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0));
+}
+
+/** 内嵌播放器底部可拖动进度条：拖动中只在本地预览、松手才真正 seek，避免频繁写 currentTime 卡顿 */
+function InlineSeekBar({
+    ratio,
+    onSeek,
+    onPreview,
+}: {
+    ratio: number;
+    onSeek: (ratio: number) => void;
+    onPreview: (ratio: number | null) => void;
+}) {
+    const widthRef = useRef(0);
+    const xRef = useRef(0);
+    const barRef = useRef<any>(null);
+    const [dragRatio, setDragRatio] = useState<number | null>(null);
+    const shown = dragRatio ?? clamp01(ratio);
+    const cbRef = useRef({ onSeek, onPreview });
+    cbRef.current = { onSeek, onPreview };
+    const dragRef = useRef<number | null>(null);
+
+    const responder = useMemo(
+        () =>
+            PanResponder.create({
+                onStartShouldSetPanResponder: () => true,
+                onMoveShouldSetPanResponder: () => true,
+                onPanResponderTerminationRequest: () => false,
+                onPanResponderGrant: evt => {
+                    const r = clamp01((evt.nativeEvent.pageX - xRef.current) / Math.max(1, widthRef.current));
+                    dragRef.current = r;
+                    setDragRatio(r);
+                    cbRef.current.onPreview(r);
+                },
+                onPanResponderMove: evt => {
+                    const r = clamp01((evt.nativeEvent.pageX - xRef.current) / Math.max(1, widthRef.current));
+                    dragRef.current = r;
+                    setDragRatio(r);
+                    cbRef.current.onPreview(r);
+                },
+                onPanResponderRelease: () => {
+                    const r = dragRef.current;
+                    dragRef.current = null;
+                    setDragRatio(null);
+                    cbRef.current.onPreview(null);
+                    if (r != null) cbRef.current.onSeek(r);
+                },
+                onPanResponderTerminate: () => {
+                    dragRef.current = null;
+                    setDragRatio(null);
+                    cbRef.current.onPreview(null);
+                },
+            }),
+        [],
+    );
+
+    return (
+        <View
+            ref={barRef}
+            style={styles.seekHit}
+            onLayout={e => {
+                widthRef.current = e.nativeEvent.layout.width;
+                barRef.current?.measureInWindow((x: number) => {
+                    xRef.current = x;
+                });
+            }}
+            {...responder.panHandlers}
+            accessibilityLabel="拖动调整进度"
+        >
+            <View style={styles.seekTrack}>
+                <View style={[styles.seekFill, { width: `${shown * 100}%` }]} />
+            </View>
+            <View style={[styles.seekThumb, { left: `${shown * 100}%` }]} />
+        </View>
+    );
+}
+
+/** 追剧详情页内嵌播放器：默认只显示画面；单击显示/隐藏控制层、双击播放/暂停、左右横滑调进度 */
 export function DramaInlinePlayer({
     detail,
     source,
@@ -31,10 +119,21 @@ export function DramaInlinePlayer({
     onNextEpisode?: () => void;
 }) {
     const pb = useDramaPlayback();
+    const { width: winWidth } = useWindowDimensions();
     const pbRef = useRef(pb);
     pbRef.current = pb;
     const latestRef = useRef({ detail, source, epIndex });
     latestRef.current = { detail, source, epIndex };
+
+    const [controlsVisible, setControlsVisible] = useState(false);
+    const [tapIcon, setTapIcon] = useState<'play' | 'pause' | null>(null);
+    const [previewRatio, setPreviewRatio] = useState<number | null>(null);
+    const [swipeHud, setSwipeHud] = useState<{ ratio: number; delta: number } | null>(null);
+    const [boosting, setBoosting] = useState(false);
+    const boostingRef = useRef(false);
+    const boostPrevRef = useRef(1);
+    const tapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const swipeRef = useRef<{ start: number; ratio: number } | null>(null);
 
     // 详情页挂载 / 切换作品或源时打开会话；离开详情时延迟释放（进入全屏会自动取消释放）
     useEffect(() => {
@@ -59,6 +158,12 @@ export function DramaInlinePlayer({
         }
     }, [epIndex, detail.work.key, source.id, pb.session?.epIndex, pb.session?.detail.work.key, pb.session?.source.id]);
 
+    useEffect(() => {
+        return () => {
+            if (tapTimerRef.current) clearTimeout(tapTimerRef.current);
+        };
+    }, []);
+
     const session = pb.session;
     const sameSession = !!session && session.detail.work.key === detail.work.key && session.source.id === source.id;
     const ready = sameSession && session.epIndex === epIndex;
@@ -69,7 +174,94 @@ export function DramaInlinePlayer({
     const statusError = pb.status === 'error';
     const buffering = !statusError && ready && (!pb.firstFrame || pb.status === 'loading');
     const dur = pb.duration || detail.episodes[epIndex]?.durationSec || 0;
-    const progress = dur > 0 ? Math.min(1, Math.max(0, pb.current / dur)) : 0;
+    const progress = dur > 0 ? clamp01(pb.current / dur) : 0;
+    const shownProgress = previewRatio ?? progress;
+
+    // 控制层：播放中 3.2 秒后自动收起；暂停或正在拖动进度、横滑时保持显示
+    useEffect(() => {
+        if (!controlsVisible || !pb.playing || previewRatio != null || swipeHud) return;
+        const timer = setTimeout(() => setControlsVisible(false), 3200);
+        return () => clearTimeout(timer);
+    }, [controlsVisible, pb.playing, previewRatio, swipeHud]);
+
+    const refState = useRef({ progress, dur, winWidth });
+    refState.current = { progress, dur, winWidth };
+
+    const gesture = useMemo(() => {
+        const pan = Gesture.Pan()
+            .activeOffsetX([-16, 16])
+            .failOffsetY([-16, 16])
+            .runOnJS(true)
+            .onBegin(() => {
+                swipeRef.current = {
+                    start: refState.current.progress,
+                    ratio: refState.current.progress,
+                };
+            })
+            .onUpdate((e: any) => {
+                const st = swipeRef.current;
+                const { dur: d, winWidth: w } = refState.current;
+                if (!st || d <= 0) return;
+                const span = Math.max(240, w * 0.72);
+                st.ratio = clamp01(st.start + e.translationX / span);
+                setSwipeHud({
+                    ratio: st.ratio,
+                    delta: Math.round((st.ratio - st.start) * d),
+                });
+            })
+            .onEnd(() => {
+                const st = swipeRef.current;
+                if (st && refState.current.dur > 0) pbRef.current.seekToRatio(st.ratio);
+            })
+            .onFinalize(() => {
+                swipeRef.current = null;
+                setSwipeHud(null);
+            });
+
+        const doubleTap = Gesture.Tap()
+            .numberOfTaps(2)
+            .maxDuration(260)
+            .maxDelay(220)
+            .runOnJS(true)
+            .onEnd((_e: any, success: boolean) => {
+                if (!success) return;
+                const pbNow = pbRef.current;
+                const willPlay = !pbNow.playing;
+                pbNow.togglePlay();
+                setTapIcon(willPlay ? 'play' : 'pause');
+                if (tapTimerRef.current) clearTimeout(tapTimerRef.current);
+                tapTimerRef.current = setTimeout(() => setTapIcon(null), 520);
+            });
+
+        const singleTap = Gesture.Tap()
+            .numberOfTaps(1)
+            .maxDuration(260)
+            .runOnJS(true)
+            .onEnd((_e: any, success: boolean) => {
+                if (success) setControlsVisible(v => !v);
+            });
+
+        const longPress = Gesture.LongPress()
+            .minDuration(450)
+            .maxDistance(12)
+            .runOnJS(true)
+            .onStart(() => {
+                const pbNow = pbRef.current;
+                if (!pbNow.playing || boostingRef.current) return;
+                boostingRef.current = true;
+                boostPrevRef.current = pbNow.speed || 1;
+                pbNow.changeSpeed(3);
+                setBoosting(true);
+            })
+            .onFinalize(() => {
+                if (!boostingRef.current) return;
+                boostingRef.current = false;
+                pbRef.current.changeSpeed(boostPrevRef.current);
+                setBoosting(false);
+            });
+
+        return Gesture.Race(pan, longPress, Gesture.Exclusive(doubleTap, singleTap));
+    }, []);
 
     if (loading) {
         return (
@@ -115,20 +307,28 @@ export function DramaInlinePlayer({
 
     const goFullscreen = () => {
         pb.persistNow(pb.current);
+        setControlsVisible(false);
         onFullscreen(epIndex, Math.max(0, Math.floor(pb.current)));
     };
+
+    const previewTime = (previewRatio ?? progress) * dur;
+    const hudRatio = swipeHud?.ratio ?? progress;
 
     return (
         <View style={styles.root}>
             <View style={styles.stage}>
-                <VideoView player={pb.vp} style={StyleSheet.absoluteFill} nativeControls={false} contentFit="contain" />
+                <VideoView
+                    player={pb.vp}
+                    style={StyleSheet.absoluteFill}
+                    nativeControls={false}
+                    contentFit="cover"
+                    startsPictureInPictureAutomatically={pb.pipEnabled}
+                />
 
                 {!statusError ? (
-                    <Pressable
-                        onPress={() => pb.togglePlay()}
-                        style={StyleSheet.absoluteFill}
-                        accessibilityLabel={pb.playing ? '暂停' : '播放'}
-                    />
+                    <GestureDetector gesture={gesture}>
+                        <View collapsable={false} style={StyleSheet.absoluteFill} accessibilityLabel="播放区域" />
+                    </GestureDetector>
                 ) : null}
 
                 {statusError ? (
@@ -151,45 +351,90 @@ export function DramaInlinePlayer({
                     </View>
                 ) : null}
 
-                {!statusError ? (
-                    <>
+                {/* 双击播放/暂停的短暂图标反馈 */}
+                {tapIcon && !statusError ? (
+                    <View pointerEvents="none" style={styles.tapFeedback}>
+                        <View style={styles.tapFeedbackCircle}>
+                            <Icon name={tapIcon} size={24} color="#FFFFFF" strokeWidth={2.2} />
+                        </View>
+                    </View>
+                ) : null}
+
+                {/* 长按临时 3 倍速提示 */}
+                {boosting && !statusError ? (
+                    <View pointerEvents="none" style={styles.boostWrap}>
+                        <View style={styles.boostCard}>
+                            <T size={12} weight="800" color="#FFFFFF">3× 倍速中</T>
+                        </View>
+                    </View>
+                ) : null}
+
+                {/* 左右横滑调进度：中央胶囊显示目标时间与增减秒数 */}
+                {swipeHud && dur > 0 ? (
+                    <View pointerEvents="none" style={styles.seekHudWrap}>
+                        <View style={styles.seekHudCard}>
+                            <T size={17} weight="800" color="#FFFFFF" style={{ fontVariant: ['tabular-nums'] }}>
+                                {fmtTime(swipeHud.ratio * dur)}
+                            </T>
+                            <T size={10.5} weight="700" color="rgba(255,255,255,0.72)" style={{ marginTop: 2, fontVariant: ['tabular-nums'] }}>
+                                {`${swipeHud.delta >= 0 ? '+' : '-'}${Math.abs(swipeHud.delta)}s  /  ${fmtTime(dur)}`}
+                            </T>
+                        </View>
+                    </View>
+                ) : null}
+
+                {/* 轻量进度提示：控制层收起时保留一条极细的底部进度线 */}
+                {!statusError && !controlsVisible ? (
+                    <View pointerEvents="none" style={styles.idleTrack}>
+                        <View style={[styles.idleFill, { width: `${hudRatio * 100}%` }]} />
+                    </View>
+                ) : null}
+
+                {!statusError && controlsVisible ? (
+                    <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
                         <LinearGradient
                             pointerEvents="none"
-                            colors={['rgba(0,0,0,0)', 'rgba(0,0,0,0.62)']}
+                            colors={['rgba(0,0,0,0)', 'rgba(0,0,0,0.72)']}
                             style={styles.bottomShade}
                         />
-                        <View pointerEvents="none" style={[styles.progressTrack, { width: `${progress * 100}%` }]} />
-                        <View style={styles.bottomBar}>
-                            <Pressable
-                                onPress={() => pb.togglePlay()}
-                                hitSlop={8}
-                                style={styles.smallBtn}
-                                accessibilityLabel={pb.playing ? '暂停' : '播放'}
-                            >
-                                <Icon
-                                    name={pb.ended ? 'refresh' : pb.playing ? 'pause' : 'play'}
-                                    size={15}
-                                    color="#FFFFFF"
-                                    strokeWidth={2.2}
-                                />
-                            </Pressable>
-                            <T size={10} color="rgba(255,255,255,0.85)" style={{ fontVariant: ['tabular-nums'] }}>
-                                {fmtTime(pb.current)}
-                            </T>
-                            <T size={10} color="rgba(255,255,255,0.5)" style={{ fontVariant: ['tabular-nums'] }}>
-                                / {fmtTime(dur)}
-                            </T>
-                            <View style={{ flex: 1 }} />
-                            <Pressable
-                                onPress={goFullscreen}
-                                hitSlop={8}
-                                style={styles.fullscreenBtn}
-                                accessibilityLabel="全屏播放"
-                            >
-                                <Icon name="expand" size={16} color="#FFFFFF" strokeWidth={2.2} />
-                            </Pressable>
+                        <View style={styles.controls}>
+                            <InlineSeekBar
+                                ratio={shownProgress}
+                                onPreview={r => setPreviewRatio(r)}
+                                onSeek={r => pb.seekToRatio(r)}
+                            />
+                            <View style={styles.controlRow}>
+                                <Pressable
+                                    onPress={() => pb.togglePlay()}
+                                    hitSlop={10}
+                                    style={styles.ctrlPlay}
+                                    accessibilityLabel={pb.playing ? '暂停' : '播放'}
+                                >
+                                    <Icon
+                                        name={pb.ended ? 'refresh' : pb.playing ? 'pause' : 'play'}
+                                        size={19}
+                                        color="#FFFFFF"
+                                        strokeWidth={2.2}
+                                    />
+                                </Pressable>
+                                <T size={11} color="rgba(255,255,255,0.92)" style={{ fontVariant: ['tabular-nums'] }}>
+                                    {fmtTime(previewRatio != null ? previewTime : pb.current)}
+                                </T>
+                                <T size={11} color="rgba(255,255,255,0.55)" style={{ fontVariant: ['tabular-nums'] }}>
+                                    / {fmtTime(dur)}
+                                </T>
+                                <View style={{ flex: 1 }} />
+                                <Pressable
+                                    onPress={goFullscreen}
+                                    hitSlop={10}
+                                    style={styles.fullscreenBtn}
+                                    accessibilityLabel="全屏播放"
+                                >
+                                    <Icon name="expand" size={16} color="#FFFFFF" strokeWidth={2.2} />
+                                </Pressable>
+                            </View>
                         </View>
-                    </>
+                    </View>
                 ) : null}
             </View>
         </View>
@@ -197,7 +442,7 @@ export function DramaInlinePlayer({
 }
 
 const styles = StyleSheet.create({
-    root: { flex: 1, backgroundColor: '#0B0D12' },
+    root: { flex: 1, backgroundColor: '#07090D' },
     stage: { flex: 1 },
     stateBox: {
         position: 'absolute',
@@ -232,32 +477,109 @@ const styles = StyleSheet.create({
         paddingVertical: 7,
         backgroundColor: '#FFFFFF',
     },
-    bottomShade: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 64 },
-    progressTrack: {
+    tapFeedback: {
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    tapFeedbackCircle: {
+        width: 48,
+        height: 48,
+        borderRadius: 24,
+        backgroundColor: 'rgba(0,0,0,0.46)',
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    boostWrap: {
+        position: 'absolute',
+        top: 10,
+        left: 0,
+        right: 0,
+        alignItems: 'center',
+    },
+    boostCard: {
+        borderRadius: 999,
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        backgroundColor: 'rgba(8,10,14,0.72)',
+    },
+    seekHudWrap: {
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    seekHudCard: {
+        borderRadius: 14,
+        paddingHorizontal: 16,
+        paddingVertical: 9,
+        backgroundColor: 'rgba(8,10,14,0.78)',
+        alignItems: 'center',
+    },
+    idleTrack: {
         position: 'absolute',
         left: 0,
+        right: 0,
         bottom: 0,
         height: 2,
-        backgroundColor: '#FFFFFF',
-        opacity: 0.92,
+        backgroundColor: 'rgba(255,255,255,0.18)',
     },
-    bottomBar: {
+    idleFill: { height: 2, backgroundColor: 'rgba(255,255,255,0.86)' },
+    bottomShade: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 96 },
+    controls: {
         position: 'absolute',
-        left: 8,
-        right: 8,
-        bottom: 6,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        paddingHorizontal: 12,
+        paddingBottom: 6,
+    },
+    seekHit: {
+        height: 26,
+        justifyContent: 'center',
+        marginHorizontal: 2,
+    },
+    seekTrack: {
+        height: 3,
+        borderRadius: 2,
+        backgroundColor: 'rgba(255,255,255,0.28)',
+        overflow: 'hidden',
+    },
+    seekFill: {
+        height: 3,
+        borderRadius: 2,
+        backgroundColor: '#FFFFFF',
+    },
+    seekThumb: {
+        position: 'absolute',
+        width: 11,
+        height: 11,
+        borderRadius: 6,
+        marginLeft: -5.5,
+        backgroundColor: '#FFFFFF',
+        top: 7.5,
+    },
+    controlRow: {
         height: 30,
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 6,
+        gap: 5,
+        marginTop: 1,
     },
-    smallBtn: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center' },
+    ctrlPlay: { width: 30, height: 30, alignItems: 'center', justifyContent: 'center', marginLeft: -3 },
     fullscreenBtn: {
         width: 30,
         height: 30,
         borderRadius: 10,
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: 'rgba(0,0,0,0.38)',
+        backgroundColor: 'rgba(255,255,255,0.14)',
     },
 });

@@ -1,6 +1,6 @@
 /** App 版本与关于页更新记录的单一事实来源（所有 UI 都从这里读版本号） */
-export const APP_VERSION = '3.7.1';
-export const APP_VERSION_NAME = '公开版';
+export const APP_VERSION = '3.8.2';
+export const APP_VERSION_NAME = '第八版 · 体验修复';
 /** 界面显示的版本号统一带小写 v；APK 文件名与 versionName 仍使用不带 v 的 APP_VERSION */
 export const APP_VERSION_TAG = `v${APP_VERSION}`;
 export const APP_VERSION_LABEL = `${APP_VERSION_TAG} · ${APP_VERSION_NAME}`;
@@ -28,10 +28,58 @@ export type ReleaseNote = {
  */
 export const RELEASE_NOTES: ReleaseNote[] = [
     {
+        version: '3.8.2',
+        title: '第八版 · 体验修复',
+        date: '2027-01-01',
+        current: true,
+        highlight: '修复了一些bug，优化看小说翻页与音乐推荐体验',
+    },
+    {
+        version: '3.8.1',
+        title: '第八版 · 体验修复',
+        date: '2026-12-31',
+        current: false,
+        highlight: '修复了一些bug',
+    },
+    {
+        version: '3.8.0',
+        title: '第八版 · 超级岛与双页音乐',
+        date: '2026-12-31',
+        current: false,
+        highlight: '支持原生超级岛歌词、追剧投屏与音乐双页，界面体验全面优化',
+        sections: [
+            {
+                label: '新增',
+                items: [
+                    '原生超级岛 / 系统媒体歌词适配：播放音乐时，超级岛展开态、锁屏与通知默认显示当前歌词，可在音乐设置中关闭',
+                    '音乐首页双分页：「推荐」实时加载推荐歌单与排行榜，「我的」管理本地歌单与最近播放',
+                    '支持粘贴外部歌单分享链接，导入并保存为本地歌单，可直接播放',
+                    '追剧投屏：全屏播放器可搜索并连接同一局域网内的 DLNA 电视（仅支持可直链的剧集源）',
+                    '追剧设置新增「小窗播放」「切屏播放」两个独立开关，支持系统画中画与后台音频播放',
+                ],
+            },
+            {
+                label: '变更',
+                items: [
+                    '追剧详情页视频改为通栏 16:9 画面；单击显示控制栏、双击播放/暂停、左右横滑调进度',
+                    '全屏播放器新增双击播放/暂停、横滑调进度；选集改为右侧悬浮圆角面板',
+                    '音乐页与看小说页全新界面，并适配全部 14 套主题',
+                    '精简通用设置「使用手册」入口的小字说明',
+                ],
+            },
+            {
+                label: '修复',
+                items: [
+                    '优化全屏播放器手势判定，长按 3 倍速为真实倍速播放，不再与点击、滑动操作互相干扰',
+                ],
+            },
+        ],
+    },
+    {
         version: '3.7.1',
         title: '公开版',
         date: '2026-12-30',
-        current: true,
+        current: false,
         highlight: '做出了一些细微调整',
     },
     {

@@ -183,4 +183,22 @@ internal object UpnpSoap {
             "<item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>MusicFree</dc:title>" +
             "<upnp:class>object.item.audioItem.musicTrack</upnp:class>" +
             "<res protocolInfo=\"${XmlLite.escape(protocolInfo)}\"${duration?.let { " duration=\"$it\"" } ?: ""}>${XmlLite.escape(url)}</res></item></DIDL-Lite>"
+
+    /** 追剧投屏的 DIDL：直接给出剧集 http(s) 直链（mp4 / m3u8），由电视自行拉流 */
+    fun didlVideo(title: String, url: String, protocolInfo: String, durationSec: Int? = null): String {
+        val dur = durationSec?.takeIf { it > 0 }?.let { " duration=\"${formatDuration(it.toLong() * 1000)}\"" } ?: ""
+        return "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" " +
+            "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">" +
+            "<item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>${XmlLite.escape(title)}</dc:title>" +
+            "<upnp:class>object.item.videoItem.movie</upnp:class>" +
+            "<res protocolInfo=\"${XmlLite.escape(protocolInfo)}\"$dur>${XmlLite.escape(url)}</res></item></DIDL-Lite>"
+    }
+
+    private fun formatDuration(ms: Long): String {
+        val total = ms.coerceAtLeast(0) / 1000
+        val h = total / 3600
+        val m = (total % 3600) / 60
+        val s = total % 60
+        return "%d:%02d:%02d".format(h, m, s)
+    }
 }

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { LinearGradient } from 'expo-linear-gradient';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
     ActivityIndicator,
     BackHandler,
@@ -7,10 +8,11 @@ import {
     ScrollView,
     StatusBar,
     StyleSheet,
+    type ScrollViewInstance,
     useWindowDimensions,
     View,
 } from 'react-native';
-import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Icon } from '../icons';
 import { cleanChapterText, fetchOnlineContent, loadNovelSources } from '../novelSourceEngine';
@@ -23,21 +25,75 @@ import {
     setNovelPref,
     updateNovelChapterContent,
 } from '../novelStore';
+import { shadowFor, usePalette } from '../theme';
 import { T } from '../ui';
 
 import type { NovelBook, NovelChapter } from '../novelTypes';
 
-
 type TurnMode = 'cover' | 'simulation' | 'vertical' | 'scroll';
-type ReaderBg = 'paper' | 'white' | 'green' | 'dark';
+type ReaderBg = 'auto' | 'paper' | 'white' | 'green' | 'dark';
 type ReaderPrefs = { fontSize: number; lineHeight: number; turn: TurnMode; bg: ReaderBg };
+type ThemePalette = ReturnType<typeof usePalette>;
+type ReaderColors = {
+    bg: string;
+    ink: string;
+    subtle: string;
+    bar: string;
+    border: string;
+    accent: string;
+    accentInk: string;
+    soft: string;
+    progressBg: string;
+};
 
-const DEFAULT_PREFS: ReaderPrefs = { fontSize: 18, lineHeight: 31, turn: 'cover', bg: 'paper' };
-const BG: Record<ReaderBg, { bg: string; ink: string; subtle: string; bar: string }> = {
-    paper: { bg: '#F5EEDC', ink: '#2A2419', subtle: 'rgba(42,36,25,0.55)', bar: 'rgba(245,238,220,0.96)' },
-    white: { bg: '#FCFCFA', ink: '#1C1D20', subtle: 'rgba(28,29,32,0.55)', bar: 'rgba(252,252,250,0.96)' },
-    green: { bg: '#DFEBDD', ink: '#1F2A20', subtle: 'rgba(31,42,32,0.55)', bar: 'rgba(223,235,221,0.96)' },
-    dark: { bg: '#15171C', ink: '#C7CAD1', subtle: 'rgba(199,202,209,0.5)', bar: 'rgba(21,23,28,0.96)' },
+const PREFS_KEY = 'novel_reader_prefs_v2';
+const LEGACY_PREFS_KEY = 'novel_reader_prefs_v1';
+const DEFAULT_PREFS: ReaderPrefs = { fontSize: 18, lineHeight: 31, turn: 'cover', bg: 'auto' };
+const FIXED_BG: Record<Exclude<ReaderBg, 'auto'>, ReaderColors> = {
+    paper: {
+        bg: '#F5EEDC',
+        ink: '#2A2419',
+        subtle: 'rgba(42,36,25,0.56)',
+        bar: 'rgba(250,244,229,0.97)',
+        border: 'rgba(90,72,40,0.14)',
+        accent: '#8A5A2F',
+        accentInk: '#FFFFFF',
+        soft: 'rgba(138,90,47,0.11)',
+        progressBg: 'rgba(42,36,25,0.13)',
+    },
+    white: {
+        bg: '#FCFCFA',
+        ink: '#1C1D20',
+        subtle: 'rgba(28,29,32,0.55)',
+        bar: 'rgba(255,255,255,0.97)',
+        border: 'rgba(0,0,0,0.09)',
+        accent: '#1C1D20',
+        accentInk: '#FFFFFF',
+        soft: 'rgba(0,0,0,0.055)',
+        progressBg: 'rgba(0,0,0,0.1)',
+    },
+    green: {
+        bg: '#DFEBDD',
+        ink: '#1F2A20',
+        subtle: 'rgba(31,42,32,0.56)',
+        bar: 'rgba(231,241,229,0.97)',
+        border: 'rgba(35,65,40,0.15)',
+        accent: '#2E6B45',
+        accentInk: '#FFFFFF',
+        soft: 'rgba(46,107,69,0.13)',
+        progressBg: 'rgba(31,42,32,0.14)',
+    },
+    dark: {
+        bg: '#15171C',
+        ink: '#C9CCD4',
+        subtle: 'rgba(201,204,212,0.5)',
+        bar: 'rgba(27,30,38,0.97)',
+        border: 'rgba(255,255,255,0.1)',
+        accent: '#E9EBF1',
+        accentInk: '#15171C',
+        soft: 'rgba(255,255,255,0.08)',
+        progressBg: 'rgba(255,255,255,0.14)',
+    },
 };
 const TURN_OPTIONS: { id: TurnMode; label: string }[] = [
     { id: 'cover', label: '覆盖' },
@@ -45,56 +101,132 @@ const TURN_OPTIONS: { id: TurnMode; label: string }[] = [
     { id: 'vertical', label: '上下' },
     { id: 'scroll', label: '滚动' },
 ];
-const BG_OPTIONS: { id: ReaderBg; label: string; color: string }[] = [
+const BG_OPTIONS: { id: ReaderBg; label: string; color?: string }[] = [
+    { id: 'auto', label: '跟随主题' },
     { id: 'white', label: '纯白', color: '#FCFCFA' },
     { id: 'paper', label: '羊皮纸', color: '#F5EEDC' },
     { id: 'green', label: '护眼绿', color: '#DFEBDD' },
     { id: 'dark', label: '夜间', color: '#15171C' },
 ];
+const DIR_ROW_H = 56;
+type PageLayout = { pages: string[]; starts: number[] };
+const EMPTY_PAGE_LAYOUT: PageLayout = { pages: [], starts: [0] };
 
-function paginate(text: string, size: number): string[] {
-    if (size <= 0) return [text];
-    const pages: string[] = [];
-    const clean = text.replace(/^\n+/, '');
-    let page = '';
-    // 按段落/换行优先分页：不把一句话拦腰切断；超长段落再按字数硬切
-    const pushPage = () => {
-        if (page.length) {
-            pages.push(page);
-            page = '';
+/** 估算单个字符占用的列宽（1 列 ≈ 一个汉字宽），英文按字符宽度保守留余量，避免实际渲染多折一行 */
+function glyphCols(ch: string): number {
+    if ((ch.codePointAt(0) ?? 0) > 0xff) return 1;
+    if (/\s/.test(ch)) return 0.32;
+    if (/[ilI.,:;'`|!]/.test(ch)) return 0.3;
+    if (/[MW@%&#]/.test(ch)) return 0.95;
+    if (/[mw]/.test(ch)) return 0.8;
+    if (/[A-Z]/.test(ch)) return 0.68;
+    if (/[0-9]/.test(ch)) return 0.58;
+    if (/[ftr()[\]{}]/.test(ch)) return 0.42;
+    return 0.55;
+}
+
+function pageIndexForOffset(starts: number[], offset: number): number {
+    if (!starts.length) return 0;
+    let lo = 0;
+    let hi = starts.length - 1;
+    let ans = 0;
+    while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if ((starts[mid] ?? 0) <= offset) {
+            ans = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
         }
-    };
-    for (const line of clean.split('\n')) {
-        let rest = line;
-        while (rest.length > 0) {
-            const remain = size - page.length - (page.length ? 1 : 0);
-            if (remain <= 0) {
-                pushPage();
-                continue;
-            }
-            if (rest.length <= remain) {
-                page = page.length ? `${page}\n${rest}` : rest;
-                rest = '';
-            } else {
-                if (page.length) {
-                    pushPage();
-                    continue;
-                }
-                page = rest.slice(0, size);
-                rest = rest.slice(size);
-                pushPage();
-            }
-        }
-        // 空行保留成一个段落间隔
-        if (!line && page.length) page += '\n';
     }
-    pushPage();
-    return pages.length ? pages : [''];
+    return ans;
+}
+
+function resolveReaderColors(bg: ReaderBg, p: ThemePalette): ReaderColors {
+    if (bg !== 'auto') return FIXED_BG[bg];
+    const base = p.canvas && p.canvas !== 'transparent' ? p.canvas : p.bg;
+    return {
+        bg: base,
+        ink: p.ink,
+        subtle: p.muted,
+        bar: p.card,
+        border: p.cardBorder ?? p.line,
+        accent: p.accent,
+        accentInk: p.accentInk,
+        soft: p.surface2,
+        progressBg: p.line2,
+    };
+}
+
+/** 给阅读器渐变/半透明层用的颜色转换；非 hex（例如 rgba / 渐变占位）原样返回 */
+function withAlpha(color: string, alpha: number): string {
+    const h = String(color || '').trim().replace('#', '');
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    if (/^[0-9a-fA-F]{3}$/.test(h)) {
+        r = parseInt(h[0]! + h[0], 16);
+        g = parseInt(h[1]! + h[1], 16);
+        b = parseInt(h[2]! + h[2], 16);
+    } else if (/^[0-9a-fA-F]{6}/.test(h)) {
+        r = parseInt(h.slice(0, 2), 16);
+        g = parseInt(h.slice(2, 4), 16);
+        b = parseInt(h.slice(4, 6), 16);
+    } else {
+        return color;
+    }
+    return `rgba(${r},${g},${b},${alpha})`;
+}
+
+/**
+ * 按「行 × 列」精确分页：中文按 1 列宽、英文数字按保守列宽估算，先折行再按每页行数切片。
+ * 同时记录每页在正文中的起始字符偏移，用来恢复阅读位置和字号变化后的页码。
+ * 这样每个分页的实际行数不会超过页面可容纳行数，不再依赖页内滚动造成“卡住/溢出”。
+ */
+function paginateText(text: string, rows: number, cols: number): PageLayout {
+    if (rows <= 0 || cols <= 0) return { pages: [text], starts: [0] };
+    const clean = text.replace(/\r\n?/g, '\n').replace(/^\n+/, '');
+    const lines: { text: string; start: number }[] = [];
+    let pos = 0;
+    for (const raw of clean.split('\n')) {
+        const paraStart = pos;
+        pos += raw.length + 1;
+        const para = raw.replace(/[ \t]+$/g, '');
+        if (!para) {
+            if (lines.length > 0) lines.push({ text: '', start: paraStart });
+            continue;
+        }
+        let cur = '';
+        let curStart = paraStart;
+        let width = 0;
+        for (let i = 0; i < para.length; i += 1) {
+            const ch = para[i]!;
+            const cw = glyphCols(ch);
+            if (cur && width + cw > cols) {
+                lines.push({ text: cur, start: curStart });
+                cur = ch;
+                curStart = paraStart + i;
+                width = cw;
+            } else {
+                cur += ch;
+                width += cw;
+            }
+        }
+        if (cur) lines.push({ text: cur, start: curStart });
+    }
+    const pages: string[] = [];
+    const starts: number[] = [];
+    for (let i = 0; i < lines.length; i += rows) {
+        pages.push(lines.slice(i, i + rows).map(line => line.text).join('\n'));
+        starts.push(lines[i]!.start);
+    }
+    return pages.length ? { pages, starts } : { pages: [''], starts: [0] };
 }
 
 export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => void }) {
     const { width, height } = useWindowDimensions();
     const insets = useSafeAreaInsets();
+    const theme = usePalette();
     const [book, setBook] = useState<NovelBook | null>(() => getNovelBook(bookId));
     const [chapters, setChapters] = useState<NovelChapter[]>(() => listNovelChapters(bookId));
     const [chapterIdx, setChapterIdx] = useState(() => {
@@ -105,46 +237,75 @@ export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => 
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [retryTick, setRetryTick] = useState(0);
-    const [prefs, setPrefs] = useState<ReaderPrefs>(() => ({ ...DEFAULT_PREFS, ...getNovelPref<Partial<ReaderPrefs>>('novel_reader_prefs_v1', {}) }));
+    const [prefs, setPrefs] = useState<ReaderPrefs>(() => {
+        const saved = getNovelPref<Partial<ReaderPrefs> | null>(PREFS_KEY, null);
+        if (saved && typeof saved === 'object') return { ...DEFAULT_PREFS, ...saved };
+        // 旧版默认的羊皮纸升级为「跟随主题」，用户明确选过的其他底色保持不变
+        const legacy = getNovelPref<Partial<ReaderPrefs>>(LEGACY_PREFS_KEY, {});
+        const legacyBg: ReaderBg =
+            legacy.bg && legacy.bg !== 'paper' ? legacy.bg : 'auto';
+        return { ...DEFAULT_PREFS, ...legacy, bg: legacyBg };
+    });
     const [dirOpen, setDirOpen] = useState(false);
     const [setOpen, setSetOpen] = useState(false);
+    const [chromeVisible, setChromeVisible] = useState(true);
     const [pageIdx, setPageIdx] = useState(0);
-    const [bodyH, setBodyH] = useState(() => Math.max(260, height - 180));
+    const [scrollRatio, setScrollRatio] = useState(0);
+    const [bodyH, setBodyH] = useState(() => height);
     const listRef = useRef<FlatList<string>>(null);
+    const scrollRef = useRef<ScrollViewInstance>(null);
+    const scrollContentHRef = useRef(0);
+    const scrollLayoutHRef = useRef(0);
+    const scrollRestorePendingRef = useRef(true);
     const scrollRatioRef = useRef(0);
     const initialOffsetRef = useRef<number>(getNovelBook(bookId)?.current_offset ?? 0);
     const needInitialPageRef = useRef(true);
+    const loadSeqRef = useRef(0);
+    const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
     const chapterIdxRef = useRef(chapterIdx);
     chapterIdxRef.current = chapterIdx;
     const prefsRef = useRef(prefs);
     prefsRef.current = prefs;
 
-    const bg = BG[prefs.bg];
-    const colorScheme = bg;
+    const colors = resolveReaderColors(prefs.bg, theme);
     const paged = prefs.turn !== 'scroll';
     const horizontalPaged = prefs.turn === 'cover' || prefs.turn === 'simulation';
-    const charsPerPage = useMemo(() => {
-        const rows = Math.max(6, Math.floor((height - 230) / prefs.lineHeight));
-        const cols = Math.max(10, Math.floor((width - 52) / prefs.fontSize));
-        return Math.max(120, rows * cols);
-    }, [width, height, prefs.fontSize, prefs.lineHeight]);
-    const pages = useMemo(() => (paged ? paginate(content, charsPerPage) : []), [paged, content, charsPerPage]);
+    const topPad = insets.top + 22;
+    const bottomPad = insets.bottom + 42;
+    const pageExtent = horizontalPaged ? Math.max(1, width) : Math.max(1, bodyH);
+    const pageMetrics = useMemo(() => {
+        const usableH = Math.max(120, bodyH - topPad - bottomPad);
+        // 底部多留 4px 余量，抵消不同机型字体度量的细微差异
+        const rows = Math.max(5, Math.floor((usableH - 4) / prefs.lineHeight));
+        // 留一点宽度余量，避免字体渲染比估算略宽导致自动换行多出一行
+        const cols = Math.max(8, Math.floor((width - 52) / (prefs.fontSize * 1.03 + 0.35)));
+        return { rows, cols, chars: Math.max(40, rows * cols) };
+    }, [width, bodyH, topPad, bottomPad, prefs.fontSize, prefs.lineHeight]);
+    const pageLayout = useMemo<PageLayout>(
+        () => (paged ? paginateText(content, pageMetrics.rows, pageMetrics.cols) : EMPTY_PAGE_LAYOUT),
+        [paged, content, pageMetrics.rows, pageMetrics.cols],
+    );
+    const pages = pageLayout.pages;
+    const pageStarts = pageLayout.starts;
+    const pageStartsRef = useRef<number[]>([0]);
+    pageStartsRef.current = pageStarts;
     const pagesLenRef = useRef(1);
     pagesLenRef.current = Math.max(1, pages.length);
     const pageIdxRef = useRef(0);
     pageIdxRef.current = pageIdx;
-    const charsPerPageRef = useRef(charsPerPage);
-    charsPerPageRef.current = charsPerPage;
     const contentLenRef = useRef(0);
     contentLenRef.current = content.length;
 
     // 加载当前章节（在线章节按需拉取并缓存）
     const loadChapter = useCallback(
         async (idx: number, keepInitial = false) => {
+            const seq = ++loadSeqRef.current;
             const ch = getNovelChapter(bookId, idx);
             if (!ch) {
-                setError('没有找到这一章');
-                setLoading(false);
+                if (seq === loadSeqRef.current) {
+                    setError('没有找到这一章');
+                    setLoading(false);
+                }
                 return;
             }
             setChapterIdx(idx);
@@ -152,10 +313,13 @@ export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => 
             setError('');
             setContent('');
             setPageIdx(0);
-            if (!keepInitial) {
-                initialOffsetRef.current = 0;
-                needInitialPageRef.current = true;
-            }
+            pageIdxRef.current = 0;
+            setScrollRatio(0);
+            scrollRatioRef.current = 0;
+            scrollContentHRef.current = 0;
+            scrollRestorePendingRef.current = true;
+            needInitialPageRef.current = true;
+            if (!keepInitial) initialOffsetRef.current = 0;
             try {
                 if (ch.content) {
                     let cached = ch.content;
@@ -168,6 +332,7 @@ export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => 
                             cached = cleaned;
                         }
                     }
+                    if (seq !== loadSeqRef.current) return;
                     setContent(cached);
                     setLoading(false);
                     return;
@@ -177,10 +342,13 @@ export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => 
                 const source = loadNovelSources().find(s => s.id === b.source_id);
                 if (!source) throw new Error('这个在线书源已不存在');
                 const fetched = await fetchOnlineContent(source, b.book_url, ch.url);
+                // 快速连续切章时丢弃过期请求，避免旧章内容覆盖新章
+                if (seq !== loadSeqRef.current) return;
                 updateNovelChapterContent(bookId, idx, fetched.text);
                 setContent(fetched.text);
                 setLoading(false);
             } catch (e) {
+                if (seq !== loadSeqRef.current) return;
                 setError(e instanceof Error ? e.message : '章节加载失败');
                 setLoading(false);
             }
@@ -189,11 +357,19 @@ export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => 
     );
 
     useEffect(() => {
-        setBook(getNovelBook(bookId));
+        const b = getNovelBook(bookId);
+        const startIdx = b
+            ? Math.max(0, Math.min(b.current_chapter, Math.max(0, b.total_chapters - 1)))
+            : 0;
+        setBook(b);
         setChapters(listNovelChapters(bookId));
-        void loadChapter(chapterIdxRef.current, true);
-         
-    }, [bookId, retryTick]);
+        chapterIdxRef.current = startIdx;
+        setChapterIdx(startIdx);
+        initialOffsetRef.current = b?.current_offset ?? 0;
+        scrollRestorePendingRef.current = true;
+        needInitialPageRef.current = true;
+        void loadChapter(startIdx, true);
+    }, [bookId, retryTick, loadChapter]);
 
     const persist = useCallback(
         (idx: number, offset: number, progress: number) => {
@@ -203,43 +379,76 @@ export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => 
         [bookId],
     );
 
-    // 初始定位到上次阅读位置（分页模式）
-    useEffect(() => {
-        if (loading || error || !paged || !pages.length || !needInitialPageRef.current) return;
+    // 初始定位 / 字号或模式变化后重新定位：滚动模式映射回对应页首偏移，分页模式直接按页起始位置对齐
+    useLayoutEffect(() => {
+        if (loading || error || !paged || !pages.length) return;
+        const maxIdx = pages.length - 1;
+        const target = needInitialPageRef.current
+            ? Math.max(0, Math.min(maxIdx, pageIndexForOffset(pageStarts, initialOffsetRef.current)))
+            : Math.max(0, Math.min(maxIdx, pageIdxRef.current));
         needInitialPageRef.current = false;
-        const target = Math.max(0, Math.min(pages.length - 1, Math.floor(initialOffsetRef.current / Math.max(1, charsPerPage))));
-        setPageIdx(target);
-        if (target > 0) {
-            requestAnimationFrame(() => {
-                try {
-                    listRef.current?.scrollToIndex({ index: target, animated: false });
-                } catch {
-                    // 列表尚未测量完成时忽略
-                }
-            });
-        }
-    }, [loading, error, paged, pages, charsPerPage]);
+        pageIdxRef.current = target;
+        setPageIdx(prev => (prev === target ? prev : target));
+        const offset = target * pageExtent;
+        const align = () => {
+            try {
+                listRef.current?.scrollToOffset({ offset, animated: false });
+            } catch {
+                // 列表尚未完成测量时忽略，下一帧会再对齐一次
+            }
+        };
+        align();
+        const raf = requestAnimationFrame(align);
+        return () => cancelAnimationFrame(raf);
+    }, [loading, error, paged, pages, pageStarts, pageExtent, horizontalPaged, prefs.turn]);
 
-    // 记录分页进度（切换章节后 pages.length 可能不变，必须把 chapterIdx 纳入依赖）
+    // 记录分页进度（字符偏移取自每页真实起始位置，字体/行距变化后仍能还原）
     useEffect(() => {
-        if (loading || error || !paged || !content) return;
-        const total = Math.max(1, pages.length);
-        persist(chapterIdx, pageIdx * charsPerPage, (pageIdx + 1) / total);
-         
-    }, [chapterIdx, pageIdx, pages.length, paged, loading, error]);
+        if (loading || error || !paged || !content || needInitialPageRef.current) return;
+        const idx = Math.max(0, Math.min(pagesLenRef.current - 1, pageIdx));
+        const start = pageStartsRef.current[idx] ?? 0;
+        persist(chapterIdx, start, (idx + 1) / pagesLenRef.current);
+    }, [chapterIdx, pageIdx, pageStarts, paged, loading, error, content, persist]);
+
+    // 滚动模式恢复上次位置（按正文比例定位，退出重进/切章/切模式都能还原）
+    const tryRestoreScroll = useCallback(() => {
+        if (!scrollRestorePendingRef.current) return;
+        const contentH = scrollContentHRef.current;
+        const layoutH = scrollLayoutHRef.current || bodyH;
+        const len = contentLenRef.current;
+        if (contentH <= 0 || layoutH <= 0) return;
+        const ratio = Math.max(0, Math.min(1, initialOffsetRef.current / Math.max(1, len)));
+        const maxY = Math.max(0, contentH - layoutH);
+        const y = Math.round(ratio * maxY);
+        scrollRestorePendingRef.current = false;
+        scrollRatioRef.current = ratio;
+        setScrollRatio(ratio);
+        try {
+            scrollRef.current?.scrollTo({ y, animated: false });
+        } catch {
+            // 滚动视图尚未挂载时忽略
+        }
+    }, [bodyH]);
+
+    useEffect(() => {
+        if (paged || loading || error || !content) return;
+        scrollRestorePendingRef.current = true;
+        const raf = requestAnimationFrame(() => tryRestoreScroll());
+        return () => cancelAnimationFrame(raf);
+    }, [paged, loading, error, content, tryRestoreScroll]);
 
     // 退出时保存进度：只读 ref，避免闭包停留在首次渲染的空内容/旧页码
     useEffect(() => {
         return () => {
             const pr = prefsRef.current;
             const isPaged = pr.turn !== 'scroll';
-            const cp = charsPerPageRef.current;
             const pi = pageIdxRef.current;
-            const offset = isPaged ? pi * cp : scrollRatioRef.current * contentLenRef.current;
+            const starts = pageStartsRef.current;
+            const startOffset = starts[Math.max(0, Math.min(starts.length - 1, pi))] ?? 0;
+            const offset = isPaged ? startOffset : scrollRatioRef.current * contentLenRef.current;
             const prog = isPaged ? (pi + 1) / pagesLenRef.current : Math.max(0.01, scrollRatioRef.current);
             saveNovelProgress(bookId, chapterIdxRef.current, offset, prog);
         };
-         
     }, [bookId]);
 
     // 系统返回键：先收面板，再退出阅读器
@@ -259,27 +468,47 @@ export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => 
         return () => sub.remove();
     }, [setOpen, dirOpen, onBack]);
 
+    // 沉浸阅读：菜单显示后 3.6 秒无操作自动收起；打开目录/设置或加载时不收
+    useEffect(() => {
+        if (!chromeVisible || loading || error || dirOpen || setOpen) return;
+        const timer = setTimeout(() => setChromeVisible(false), 3600);
+        return () => clearTimeout(timer);
+    }, [chromeVisible, loading, error, dirOpen, setOpen, chapterIdx, pageIdx]);
+
     const changePrefs = (patch: Partial<ReaderPrefs>) => {
         const next = { ...prefs, ...patch };
-        setPrefs(next);
-        setNovelPref('novel_reader_prefs_v1', next);
-        // 切换翻页模式后回到当前章节开头，重新分页并定位
-        if (patch.turn && patch.turn !== prefs.turn) {
-            initialOffsetRef.current = 0;
-            needInitialPageRef.current = true;
-            setPageIdx(0);
+        const modeChanged = !!patch.turn && patch.turn !== prefs.turn;
+        const layoutChanged = patch.fontSize !== undefined || patch.lineHeight !== undefined;
+        // 保留当前阅读位置：按当前页/滚动比例换算成字符偏移，重新分页后再定位回来
+        if (modeChanged || (paged && layoutChanged)) {
+            const currentOffset = paged
+                ? (pageStarts[Math.max(0, Math.min(pageStarts.length - 1, pageIdxRef.current))] ?? 0)
+                : Math.round(scrollRatioRef.current * Math.max(1, content.length));
+            initialOffsetRef.current = Math.max(0, currentOffset);
+            if (next.turn !== 'scroll') {
+                needInitialPageRef.current = true;
+            } else if (modeChanged) {
+                scrollRestorePendingRef.current = true;
+                scrollRatioRef.current = 0;
+                setScrollRatio(0);
+            }
         }
+        setPrefs(next);
+        setNovelPref(PREFS_KEY, next);
     };
 
     const goPage = (next: number) => {
         const safe = Math.max(0, Math.min(pages.length - 1, next));
         if (safe === pageIdxRef.current) return;
+        pageIdxRef.current = safe;
         setPageIdx(safe);
-        try {
-            listRef.current?.scrollToIndex({ index: safe, animated: true });
-        } catch {
-            // 列表尚未完成测量时忽略，手势/滚动结束后会同步页码
-        }
+        requestAnimationFrame(() => {
+            try {
+                listRef.current?.scrollToOffset({ offset: safe * pageExtent, animated: true });
+            } catch {
+                // 列表尚未完成测量时忽略，手势/滚动结束后会同步页码
+            }
+        });
     };
 
     const goChapter = (next: number) => {
@@ -290,131 +519,197 @@ export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => 
         void loadChapter(safe);
     };
 
+    const toggleChrome = () => {
+        if (setOpen) {
+            setSetOpen(false);
+            return;
+        }
+        if (dirOpen) {
+            setDirOpen(false);
+            return;
+        }
+        setChromeVisible(v => !v);
+    };
+
     const chapterTitle = chapters[chapterIdx]?.title || '正文';
     const total = Math.max(1, chapters.length);
-
-    const topBar = (
-        <View style={[styles.topBar, { backgroundColor: colorScheme.bar, borderBottomColor: 'rgba(128,128,128,0.16)' }]}>
-            <Pressable onPress={onBack} style={styles.iconBtn} accessibilityLabel="返回书架">
-                <Icon name="back" size={21} color={colorScheme.ink} />
-            </Pressable>
-            <View style={{ flex: 1, marginHorizontal: 8 }}>
-                <T size={14.5} weight={800} color={colorScheme.ink} numberOfLines={1}>{chapterTitle}</T>
-                <T size={10.5} color={colorScheme.subtle} numberOfLines={1} style={{ marginTop: 1 }}>{book?.title ?? ''}</T>
-            </View>
-            <Pressable onPress={() => setDirOpen(true)} style={styles.iconBtn} accessibilityLabel="目录">
-                <Icon name="note" size={18} color={colorScheme.ink} />
-            </Pressable>
-            <Pressable onPress={() => setSetOpen(v => !v)} style={styles.iconBtn} accessibilityLabel="阅读设置">
-                <Icon name="settings" size={18} color={colorScheme.ink} />
-            </Pressable>
-        </View>
-    );
-
-    const bottomBar = (
-        <View style={[styles.bottomBar, { backgroundColor: colorScheme.bar, borderTopColor: 'rgba(128,128,128,0.16)' }]}>
-            <Pressable onPress={() => goChapter(chapterIdx - 1)} disabled={chapterIdx <= 0} style={[styles.navBtn, chapterIdx <= 0 && { opacity: 0.3 }]}>
-                <T size={13} weight={700} color={colorScheme.ink}>上一章</T>
-            </Pressable>
-            <Pressable onPress={() => setDirOpen(true)} style={{ flex: 1, alignItems: 'center' }}>
-                <T size={12} weight={700} color={colorScheme.ink} numberOfLines={1}>{book?.title ?? ''} · 第 {chapterIdx + 1}/{total} 章</T>
-                <View style={[styles.progressTrack, { backgroundColor: 'rgba(128,128,128,0.22)' }]}>
-                    <View style={[styles.progressFill, { backgroundColor: colorScheme.ink, width: `${Math.round(Math.min(1, (chapterIdx + 1) / total) * 100)}%` }]} />
-                </View>
-            </Pressable>
-            <Pressable onPress={() => goChapter(chapterIdx + 1)} disabled={chapterIdx >= total - 1} style={[styles.navBtn, chapterIdx >= total - 1 && { opacity: 0.3 }]}>
-                <T size={13} weight={700} color={colorScheme.ink}>下一章</T>
-            </Pressable>
-        </View>
-    );
+    const chapterProgress = paged
+        ? pages.length > 1
+            ? (pageIdx + 1) / pages.length
+            : 1
+        : scrollRatio;
+    const overallProgress = Math.min(1, Math.max(0, (chapterIdx + chapterProgress) / total));
+    const darkSurface = prefs.bg === 'dark' || (prefs.bg === 'auto' && theme.mode === 'dark');
+    const themeSwatch = theme.canvas && theme.canvas !== 'transparent' ? theme.canvas : theme.bg;
+    const syncPageOffset = (pos: number) => {
+        const idx = Math.max(0, Math.min(pagesLenRef.current - 1, Math.round(pos / pageExtent)));
+        if (idx !== pageIdxRef.current) {
+            pageIdxRef.current = idx;
+            setPageIdx(idx);
+        }
+    };
 
     const body = loading ? (
         <View style={styles.center}>
-            <ActivityIndicator color={colorScheme.ink} />
-            <T size={12.5} color={colorScheme.subtle} style={{ marginTop: 10 }}>正在加载「{chapterTitle}」…</T>
+            <ActivityIndicator color={colors.ink} />
+            <T size={12.5} color={colors.subtle} style={{ marginTop: 12 }}>正在加载「{chapterTitle}」…</T>
         </View>
     ) : error ? (
         <View style={styles.center}>
-            <T size={14} weight={800} color={colorScheme.ink}>这一章没加载出来</T>
-            <T size={12} color={colorScheme.subtle} style={{ marginTop: 8, textAlign: 'center', lineHeight: 19, paddingHorizontal: 30 }}>{error}</T>
-            <View style={{ flexDirection: 'row', gap: 10, marginTop: 16 }}>
-                <Pressable onPress={() => setRetryTick(t => t + 1)} style={[styles.errBtn, { backgroundColor: colorScheme.ink }]}>
-                    <T size={13} weight={800} color={colorScheme.bg}>重试</T>
+            <View style={[styles.errorBadge, { backgroundColor: colors.soft }]}>
+                <Icon name="book" size={24} color={colors.subtle} />
+            </View>
+            <T size={15} weight="800" color={colors.ink} style={{ marginTop: 14 }}>这一章没加载出来</T>
+            <T size={12} color={colors.subtle} style={{ marginTop: 8, textAlign: 'center', lineHeight: 19, paddingHorizontal: 30 }}>{error}</T>
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 18 }}>
+                <Pressable onPress={() => setRetryTick(t => t + 1)} style={[styles.errBtn, { backgroundColor: colors.accent }]}>
+                    <T size={13} weight={800} color={colors.accentInk}>重试</T>
                 </Pressable>
                 {chapterIdx + 1 < total ? (
-                    <Pressable onPress={() => goChapter(chapterIdx + 1)} style={[styles.errBtn, { borderWidth: 1, borderColor: colorScheme.ink }]}>
-                        <T size={13} weight={700} color={colorScheme.ink}>下一章</T>
+                    <Pressable onPress={() => goChapter(chapterIdx + 1)} style={[styles.errBtn, { borderWidth: 1, borderColor: colors.border, backgroundColor: colors.soft }]}>
+                        <T size={13} weight={700} color={colors.ink}>下一章</T>
                     </Pressable>
                 ) : null}
             </View>
         </View>
     ) : paged ? (
         <FlatList
+            key={`reader_${prefs.turn}`}
             ref={listRef}
+            style={{ flex: 1 }}
             data={pages}
             horizontal={horizontalPaged}
-            pagingEnabled={prefs.turn !== 'simulation'}
-            snapToInterval={prefs.turn === 'simulation' ? (horizontalPaged ? width : Math.max(1, bodyH)) : undefined}
+            pagingEnabled={prefs.turn === 'cover' || prefs.turn === 'vertical'}
+            snapToInterval={prefs.turn === 'simulation' ? pageExtent : undefined}
             snapToAlignment="start"
-            decelerationRate={prefs.turn === 'simulation' ? 'fast' : undefined}
+            decelerationRate="fast"
+            disableIntervalMomentum
+            bounces={false}
+            alwaysBounceHorizontal={false}
+            alwaysBounceVertical={false}
+            overScrollMode="never"
             showsHorizontalScrollIndicator={false}
             showsVerticalScrollIndicator={false}
-            keyExtractor={(_, i) => `p_${chapterIdx}_${i}`}
-            getItemLayout={(_, index) => {
-                const ext = horizontalPaged ? width : Math.max(1, bodyH);
-                return { length: ext, offset: ext * index, index };
+            keyExtractor={(_, i) => `p_${chapterIdx}_${prefs.turn}_${i}`}
+            getItemLayout={(_, index) => ({ length: pageExtent, offset: pageExtent * index, index })}
+            onScrollBeginDrag={() => {
+                if (chromeVisible) setChromeVisible(false);
+            }}
+            onScrollEndDrag={e => {
+                const pos = horizontalPaged ? e.nativeEvent.contentOffset.x : e.nativeEvent.contentOffset.y;
+                syncPageOffset(pos);
             }}
             onMomentumScrollEnd={e => {
                 const pos = horizontalPaged ? e.nativeEvent.contentOffset.x : e.nativeEvent.contentOffset.y;
-                const ext = horizontalPaged ? Math.max(1, width) : Math.max(1, bodyH);
-                const idx = Math.round(pos / ext);
-                setPageIdx(Math.max(0, Math.min(pages.length - 1, idx)));
+                syncPageOffset(pos);
+            }}
+            onTouchStart={e => {
+                const ne = e.nativeEvent as typeof e.nativeEvent & { changedTouches?: { pageX: number; pageY: number }[] };
+                const t = ne.changedTouches?.[0] ?? ne;
+                touchStartRef.current = { x: t.pageX, y: t.pageY, t: Date.now() };
+            }}
+            onTouchEnd={e => {
+                const st = touchStartRef.current;
+                touchStartRef.current = null;
+                if (!st) return;
+                const ne = e.nativeEvent as typeof e.nativeEvent & { changedTouches?: { pageX: number; pageY: number }[] };
+                const t = ne.changedTouches?.[0] ?? ne;
+                const moved = Math.abs(t.pageX - st.x) > 14 || Math.abs(t.pageY - st.y) > 14;
+                if (moved || Date.now() - st.t > 380) return;
+                // 轻点：左侧 30% 上一页、右侧 30% 下一页、中间收起/呼出菜单；不拦截列表滑动
+                const ratio = t.pageX / Math.max(1, width);
+                if (ratio < 0.3) goPage(pageIdxRef.current - 1);
+                else if (ratio > 0.7) goPage(pageIdxRef.current + 1);
+                else toggleChrome();
             }}
             renderItem={({ item, index }) => (
                 <View
                     style={[
                         styles.readerPage,
-                        horizontalPaged ? { width, flex: 1 } : { width, height: bodyH },
-                        { paddingHorizontal: 26, paddingTop: 18, paddingBottom: 10 },
+                        { width: pageExtent, height: bodyH, paddingHorizontal: 26, paddingTop: topPad, paddingBottom: bottomPad },
                     ]}
                 >
-                    <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 8 }}>
-                        <T size={prefs.fontSize} color={colorScheme.ink} style={{ lineHeight: prefs.lineHeight }}>
-                            {item}
+                    <T
+                        size={prefs.fontSize}
+                        color={colors.ink}
+                        style={{ lineHeight: prefs.lineHeight, textAlign: 'justify', letterSpacing: 0.2, includeFontPadding: false }}
+                    >
+                        {item}
+                    </T>
+                    <View pointerEvents="none" style={[styles.pageFooter, { bottom: Math.max(insets.bottom, 10) + 8 }]}>
+                        <T size={10} color={colors.subtle} numberOfLines={1} style={{ flex: 1, marginRight: 12, opacity: 0.72 }}>
+                            {chapterTitle}
                         </T>
-                    </ScrollView>
-                    {/* 左右点按翻页：覆盖/仿真/上下模式都可用 */}
-                    <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
-                        <Pressable onPress={() => goPage(index - 1)} style={[styles.tapZone, { left: 0 }]} />
-                        <Pressable onPress={() => goPage(index + 1)} style={[styles.tapZone, { right: 0 }]} />
+                        <T size={10} color={colors.subtle} style={{ fontVariant: ['tabular-nums'], opacity: 0.72 }}>
+                            {`${index + 1} / ${pages.length}`}
+                        </T>
                     </View>
                 </View>
             )}
         />
     ) : (
         <ScrollView
+            ref={scrollRef}
             showsVerticalScrollIndicator={false}
-            contentContainerStyle={{ paddingHorizontal: 26, paddingTop: 18, paddingBottom: 30 }}
+            bounces={false}
+            overScrollMode="never"
+            contentContainerStyle={{ paddingHorizontal: 26, paddingTop: topPad, paddingBottom: Math.max(insets.bottom, 16) + 112 }}
+            onLayout={e => {
+                scrollLayoutHRef.current = Math.round(e.nativeEvent.layout.height);
+                tryRestoreScroll();
+            }}
+            onContentSizeChange={(_, h) => {
+                scrollContentHRef.current = Math.round(h);
+                tryRestoreScroll();
+            }}
             onScroll={e => {
                 const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
                 const denom = Math.max(1, contentSize.height - layoutMeasurement.height);
-                scrollRatioRef.current = Math.max(0, Math.min(1, contentOffset.y / denom));
+                const r = Math.max(0, Math.min(1, contentOffset.y / denom));
+                scrollRatioRef.current = r;
+                setScrollRatio(prev => (Math.abs(prev - r) > 0.01 ? r : prev));
+            }}
+            onScrollBeginDrag={() => {
+                if (chromeVisible) setChromeVisible(false);
             }}
             scrollEventThrottle={120}
+            onScrollEndDrag={() => {
+                persist(chapterIdx, scrollRatioRef.current * content.length, Math.max(0.01, scrollRatioRef.current));
+            }}
             onMomentumScrollEnd={() => {
                 persist(chapterIdx, scrollRatioRef.current * content.length, Math.max(0.01, scrollRatioRef.current));
             }}
+            onTouchStart={e => {
+                const ne = e.nativeEvent as typeof e.nativeEvent & { changedTouches?: { pageX: number; pageY: number }[] };
+                const t = ne.changedTouches?.[0] ?? ne;
+                touchStartRef.current = { x: t.pageX, y: t.pageY, t: Date.now() };
+            }}
+            onTouchEnd={e => {
+                const s = touchStartRef.current;
+                touchStartRef.current = null;
+                const ne = e.nativeEvent as typeof e.nativeEvent & { changedTouches?: { pageX: number; pageY: number }[] };
+                const t = ne.changedTouches?.[0];
+                if (!s || !t) return;
+                const moved = Math.abs(t.pageX - s.x) + Math.abs(t.pageY - s.y);
+                if (Date.now() - s.t < 320 && moved < 12 && t.pageX > width * 0.28 && t.pageX < width * 0.72) {
+                    toggleChrome();
+                }
+            }}
         >
-            <T size={prefs.fontSize} color={colorScheme.ink} style={{ lineHeight: prefs.lineHeight }}>
+            <T
+                size={prefs.fontSize}
+                color={colors.ink}
+                style={{ lineHeight: prefs.lineHeight, textAlign: 'justify', letterSpacing: 0.2, includeFontPadding: false }}
+            >
                 {content}
             </T>
             <Pressable
                 onPress={() => {
                     if (chapterIdx + 1 < total) goChapter(chapterIdx + 1);
                 }}
-                style={[styles.nextChapterBtn, { borderColor: 'rgba(128,128,128,0.3)' }]}
+                style={[styles.nextChapterBtn, { backgroundColor: colors.soft, borderColor: colors.border }]}
             >
-                <T size={13} weight={700} color={colorScheme.subtle}>
+                <T size={13} weight={800} color={colors.ink}>
                     {chapterIdx + 1 < total ? '本章读完 · 点击进入下一章' : '已经是最后一章了'}
                 </T>
             </Pressable>
@@ -422,9 +717,8 @@ export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => 
     );
 
     return (
-        <SafeAreaView style={[StyleSheet.absoluteFill, { backgroundColor: colorScheme.bg, zIndex: 950, elevation: 30 }]} edges={['top', 'bottom']}>
-            <StatusBar barStyle={prefs.bg === 'dark' ? 'light-content' : 'dark-content'} />
-            {topBar}
+        <View style={[StyleSheet.absoluteFill, { backgroundColor: colors.bg, zIndex: 950, elevation: 30 }]}>
+            <StatusBar barStyle={darkSurface ? 'light-content' : 'dark-content'} />
             <View
                 style={{ flex: 1 }}
                 onLayout={e => {
@@ -434,34 +728,187 @@ export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => 
             >
                 {body}
             </View>
-            {bottomBar}
+
+            {chromeVisible ? (
+                <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
+                    <LinearGradient
+                        pointerEvents="none"
+                        colors={[withAlpha(colors.bg, 0.98), withAlpha(colors.bg, 0.86), withAlpha(colors.bg, 0)]}
+                        style={[styles.topFade, { height: insets.top + 138 }]}
+                    />
+                    <LinearGradient
+                        pointerEvents="none"
+                        colors={[withAlpha(colors.bg, 0), withAlpha(colors.bg, 0.86), withAlpha(colors.bg, 0.98)]}
+                        style={[styles.bottomFade, { height: insets.bottom + 168 }]}
+                    />
+
+                    <View style={[styles.topBarRow, { paddingTop: insets.top + 8 }]}>
+                        <Pressable
+                            onPress={onBack}
+                            style={[styles.glassBtn, { backgroundColor: colors.bar, borderColor: colors.border }]}
+                            accessibilityLabel="返回书架"
+                        >
+                            <Icon name="back" size={20} color={colors.ink} strokeWidth={2} />
+                        </Pressable>
+                        <View style={{ flex: 1, marginHorizontal: 10, minWidth: 0 }}>
+                            <T size={15} weight="800" color={colors.ink} numberOfLines={1}>
+                                {chapterTitle}
+                            </T>
+                            <T size={10.5} color={colors.subtle} numberOfLines={1} style={{ marginTop: 2 }}>
+                                {book?.title ?? ''}
+                            </T>
+                        </View>
+                        <Pressable
+                            onPress={() => {
+                                setSetOpen(false);
+                                setDirOpen(true);
+                            }}
+                            style={[styles.glassBtn, { backgroundColor: colors.bar, borderColor: colors.border }]}
+                            accessibilityLabel="目录"
+                        >
+                            <Icon name="list" size={18} color={colors.ink} strokeWidth={1.9} />
+                        </Pressable>
+                        <Pressable
+                            onPress={() => {
+                                setDirOpen(false);
+                                setSetOpen(v => !v);
+                            }}
+                            style={[styles.glassBtn, { backgroundColor: colors.bar, borderColor: colors.border, marginLeft: 8 }]}
+                            accessibilityLabel="阅读设置"
+                        >
+                            <T size={14} weight="800" color={colors.ink}>Aa</T>
+                        </Pressable>
+                    </View>
+
+                    <View style={[styles.bottomOverlay, { paddingBottom: Math.max(insets.bottom + 10, 14) }]}>
+                        <View style={[styles.bottomCard, { backgroundColor: colors.bar, borderColor: colors.border, ...shadowFor(theme) }]}>
+                            <View style={styles.bottomRow}>
+                                <Pressable
+                                    onPress={() => goChapter(chapterIdx - 1)}
+                                    disabled={chapterIdx <= 0}
+                                    style={[
+                                        styles.chNavBtn,
+                                        { backgroundColor: colors.soft, borderColor: colors.border },
+                                        chapterIdx <= 0 && { opacity: 0.35 },
+                                    ]}
+                                    accessibilityLabel="上一章"
+                                >
+                                    <Icon name="prev" size={13} color={colors.ink} strokeWidth={2} />
+                                    <T size={12} weight={700} color={colors.ink} style={{ marginLeft: 4 }}>上一章</T>
+                                </Pressable>
+                                <Pressable
+                                    onPress={() => {
+                                        setSetOpen(false);
+                                        setDirOpen(true);
+                                    }}
+                                    style={styles.bottomCenter}
+                                    accessibilityLabel="打开目录"
+                                >
+                                    <T size={11.5} weight={800} color={colors.ink} numberOfLines={1}>
+                                        {`${book?.title ?? '阅读'} · ${chapterIdx + 1}/${total} 章`}
+                                    </T>
+                                    <View style={[styles.progressTrack, { backgroundColor: colors.progressBg }]}>
+                                        <View
+                                            style={[
+                                                styles.progressFill,
+                                                { backgroundColor: colors.accent, width: `${Math.round(overallProgress * 100)}%` },
+                                            ]}
+                                        />
+                                    </View>
+                                    <T size={10} color={colors.subtle} style={{ marginTop: 4 }}>
+                                        {`本章 ${Math.round(chapterProgress * 100)}%`}
+                                    </T>
+                                </Pressable>
+                                <Pressable
+                                    onPress={() => goChapter(chapterIdx + 1)}
+                                    disabled={chapterIdx >= total - 1}
+                                    style={[
+                                        styles.chNavBtn,
+                                        { backgroundColor: colors.accent, borderColor: colors.accent },
+                                        chapterIdx >= total - 1 && { opacity: 0.35 },
+                                    ]}
+                                    accessibilityLabel="下一章"
+                                >
+                                    <T size={12} weight={800} color={colors.accentInk} style={{ marginRight: 4 }}>下一章</T>
+                                    <Icon name="next" size={13} color={colors.accentInk} strokeWidth={2.2} />
+                                </Pressable>
+                            </View>
+                        </View>
+                    </View>
+                </View>
+            ) : null}
 
             {dirOpen ? (
                 <View style={StyleSheet.absoluteFill}>
-                    <Pressable style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.45)' }]} onPress={() => setDirOpen(false)} />
-                    <View style={[styles.sheet, { backgroundColor: colorScheme.bg, maxHeight: '72%', paddingBottom: Math.max(12, insets.bottom + 8) }]}>
+                    <Pressable
+                        style={[StyleSheet.absoluteFill, { backgroundColor: darkSurface ? 'rgba(0,0,0,0.55)' : 'rgba(0,0,0,0.38)' }]}
+                        onPress={() => setDirOpen(false)}
+                    />
+                    <View
+                        style={[
+                            styles.sheet,
+                            {
+                                backgroundColor: colors.bar,
+                                borderColor: colors.border,
+                                maxHeight: '78%',
+                                paddingBottom: Math.max(insets.bottom, 12),
+                            },
+                            shadowFor(theme),
+                        ]}
+                    >
+                        <View style={[styles.handle, { backgroundColor: colors.subtle }]} />
                         <View style={styles.sheetHead}>
                             <View style={{ flex: 1 }}>
-                                <T size={16} weight={800} color={colorScheme.ink}>目录</T>
-                                <T size={11} color={colorScheme.subtle} style={{ marginTop: 2 }}>共 {total} 章 · 当前第 {chapterIdx + 1} 章</T>
+                                <T size={18} weight="800" color={colors.ink}>目录</T>
+                                <T size={11} color={colors.subtle} numberOfLines={1} style={{ marginTop: 3 }}>
+                                    {book?.title ?? ''} · 共 {total} 章
+                                </T>
                             </View>
-                            <Pressable onPress={() => setDirOpen(false)} style={styles.iconBtn}>
-                                <Icon name="close" size={18} color={colorScheme.ink} />
+                            <Pressable
+                                onPress={() => setDirOpen(false)}
+                                style={[styles.sheetClose, { backgroundColor: colors.soft, borderColor: colors.border }]}
+                                accessibilityLabel="关闭目录"
+                            >
+                                <Icon name="close" size={17} color={colors.ink} />
                             </Pressable>
                         </View>
                         <FlatList
                             data={chapters}
                             keyExtractor={(_, i) => `c_${i}`}
                             initialScrollIndex={Math.max(0, chapterIdx - 3)}
-                            getItemLayout={(_, index) => ({ length: 46, offset: 46 * index, index })}
+                            getItemLayout={(_, index) => ({ length: DIR_ROW_H, offset: DIR_ROW_H * index, index })}
+                            showsVerticalScrollIndicator={false}
+                            contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 6 }}
                             renderItem={({ item, index }) => {
                                 const active = index === chapterIdx;
                                 return (
-                                    <Pressable onPress={() => goChapter(index)} style={[styles.dirRow, { borderBottomColor: 'rgba(128,128,128,0.14)' }]}>
-                                        <T size={13.5} weight={active ? 800 : '500'} color={active ? colorScheme.ink : colorScheme.ink} numberOfLines={1} style={{ flex: 1, opacity: active ? 1 : 0.78 }}>
+                                    <Pressable
+                                        onPress={() => goChapter(index)}
+                                        style={[
+                                            styles.dirRow,
+                                            active && { backgroundColor: colors.soft, borderColor: colors.border, borderWidth: 1 },
+                                        ]}
+                                    >
+                                        <View
+                                            style={[
+                                                styles.dirIndex,
+                                                { backgroundColor: active ? colors.accent : colors.soft },
+                                            ]}
+                                        >
+                                            <T size={10.5} weight="800" color={active ? colors.accentInk : colors.subtle}>
+                                                {index + 1}
+                                            </T>
+                                        </View>
+                                        <T
+                                            size={13.5}
+                                            weight={active ? '800' : '500'}
+                                            color={colors.ink}
+                                            numberOfLines={1}
+                                            style={{ flex: 1 }}
+                                        >
                                             {item.title}
                                         </T>
-                                        {active ? <View style={[styles.dirDot, { backgroundColor: colorScheme.ink }]} /> : null}
+                                        {active ? <View style={[styles.dirDot, { backgroundColor: colors.accent }]} /> : null}
                                     </Pressable>
                                 );
                             }}
@@ -472,94 +919,292 @@ export function NovelReader({ bookId, onBack }: { bookId: string; onBack: () => 
 
             {setOpen ? (
                 <View style={StyleSheet.absoluteFill}>
-                    <Pressable style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.35)' }]} onPress={() => setSetOpen(false)} />
-                    <View style={[styles.settingsSheet, { backgroundColor: colorScheme.bar, paddingBottom: Math.max(26, insets.bottom + 20) }]}>
-                        <View style={styles.sheetHead}>
-                            <T size={15} weight={800} color={colorScheme.ink}>阅读设置</T>
-                            <Pressable onPress={() => setSetOpen(false)} style={styles.iconBtn}>
-                                <Icon name="close" size={18} color={colorScheme.ink} />
+                    <Pressable
+                        style={[StyleSheet.absoluteFill, { backgroundColor: darkSurface ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0.35)' }]}
+                        onPress={() => setSetOpen(false)}
+                    />
+                    <View
+                        style={[
+                            styles.settingsSheet,
+                            {
+                                backgroundColor: colors.bar,
+                                borderColor: colors.border,
+                                paddingBottom: Math.max(insets.bottom + 18, 26),
+                            },
+                            shadowFor(theme),
+                        ]}
+                    >
+                        <View style={[styles.handle, { backgroundColor: colors.subtle }]} />
+                        <View style={[styles.sheetHead, { paddingHorizontal: 0 }]}>
+                            <T size={18} weight="800" color={colors.ink} style={{ flex: 1 }}>阅读设置</T>
+                            <Pressable
+                                onPress={() => setSetOpen(false)}
+                                style={[styles.sheetClose, { backgroundColor: colors.soft, borderColor: colors.border }]}
+                                accessibilityLabel="关闭阅读设置"
+                            >
+                                <Icon name="close" size={17} color={colors.ink} />
                             </Pressable>
                         </View>
+
                         <View style={styles.setRow}>
-                            <T size={12.5} weight={700} color={colorScheme.ink} style={{ width: 44 }}>字号</T>
-                            <Pressable onPress={() => changePrefs({ fontSize: Math.max(14, prefs.fontSize - 1), lineHeight: Math.max(24, prefs.lineHeight - 1) })} style={[styles.stepBtn, { borderColor: 'rgba(128,128,128,0.3)' }]}>
-                                <T size={17} weight={700} color={colorScheme.ink}>−</T>
-                            </Pressable>
-                            <T size={14} weight={800} color={colorScheme.ink} style={{ width: 34, textAlign: 'center' }}>{prefs.fontSize}</T>
-                            <Pressable onPress={() => changePrefs({ fontSize: Math.min(26, prefs.fontSize + 1), lineHeight: Math.min(42, prefs.lineHeight + 1) })} style={[styles.stepBtn, { borderColor: 'rgba(128,128,128,0.3)' }]}>
-                                <T size={17} weight={700} color={colorScheme.ink}>+</T>
-                            </Pressable>
+                            <T size={12.5} weight={700} color={colors.ink} style={styles.setLabel}>字号</T>
+                            <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                                <Pressable
+                                    onPress={() =>
+                                        changePrefs({
+                                            fontSize: Math.max(14, prefs.fontSize - 1),
+                                            lineHeight: Math.max(24, prefs.lineHeight - 1),
+                                        })
+                                    }
+                                    style={[styles.stepBtn, { backgroundColor: colors.soft, borderColor: colors.border }]}
+                                    accessibilityLabel="减小字号"
+                                >
+                                    <T size={18} weight={700} color={colors.ink}>−</T>
+                                </Pressable>
+                                <View style={{ alignItems: 'center', minWidth: 58 }}>
+                                    <T size={19} weight="800" color={colors.ink} style={{ fontVariant: ['tabular-nums'] }}>
+                                        {prefs.fontSize}
+                                    </T>
+                                    <T size={9.5} color={colors.subtle} style={{ marginTop: 1 }}>字号</T>
+                                </View>
+                                <Pressable
+                                    onPress={() =>
+                                        changePrefs({
+                                            fontSize: Math.min(26, prefs.fontSize + 1),
+                                            lineHeight: Math.min(42, prefs.lineHeight + 1),
+                                        })
+                                    }
+                                    style={[styles.stepBtn, { backgroundColor: colors.soft, borderColor: colors.border }]}
+                                    accessibilityLabel="增大字号"
+                                >
+                                    <T size={18} weight={700} color={colors.ink}>+</T>
+                                </Pressable>
+                            </View>
                         </View>
+
                         <View style={styles.setRow}>
-                            <T size={12.5} weight={700} color={colorScheme.ink} style={{ width: 44 }}>行距</T>
-                            {[
-                                { label: '紧凑', v: 27 },
-                                { label: '标准', v: 31 },
-                                { label: '宽松', v: 37 },
-                            ].map(opt => {
-                                const active = prefs.lineHeight === opt.v;
-                                return (
-                                    <Pressable key={opt.label} onPress={() => changePrefs({ lineHeight: opt.v })} style={[styles.setChip, active ? { backgroundColor: colorScheme.ink } : { borderWidth: 1, borderColor: 'rgba(128,128,128,0.3)' }]}>
-                                        <T size={12} weight={700} color={active ? colorScheme.bg : colorScheme.ink}>{opt.label}</T>
-                                    </Pressable>
-                                );
-                            })}
+                            <T size={12.5} weight={700} color={colors.ink} style={styles.setLabel}>行距</T>
+                            <View style={styles.chipRow}>
+                                {[
+                                    { label: '紧凑', v: 27 },
+                                    { label: '标准', v: 31 },
+                                    { label: '宽松', v: 37 },
+                                ].map(opt => {
+                                    const active = Math.abs(prefs.lineHeight - opt.v) <= 1;
+                                    return (
+                                        <Pressable
+                                            key={opt.label}
+                                            onPress={() => changePrefs({ lineHeight: opt.v })}
+                                            style={[
+                                                styles.setChip,
+                                                active
+                                                    ? { backgroundColor: colors.accent, borderColor: colors.accent }
+                                                    : { backgroundColor: colors.soft, borderColor: colors.border },
+                                            ]}
+                                        >
+                                            <T size={12} weight={active ? '800' : '600'} color={active ? colors.accentInk : colors.ink}>
+                                                {opt.label}
+                                            </T>
+                                        </Pressable>
+                                    );
+                                })}
+                            </View>
                         </View>
+
                         <View style={styles.setRow}>
-                            <T size={12.5} weight={700} color={colorScheme.ink} style={{ width: 44 }}>翻页</T>
-                            {TURN_OPTIONS.map(opt => {
-                                const active = prefs.turn === opt.id;
-                                return (
-                                    <Pressable key={opt.id} onPress={() => changePrefs({ turn: opt.id })} style={[styles.setChip, active ? { backgroundColor: colorScheme.ink } : { borderWidth: 1, borderColor: 'rgba(128,128,128,0.3)' }]}>
-                                        <T size={12} weight={700} color={active ? colorScheme.bg : colorScheme.ink}>{opt.label}</T>
-                                    </Pressable>
-                                );
-                            })}
+                            <T size={12.5} weight={700} color={colors.ink} style={styles.setLabel}>翻页</T>
+                            <View style={styles.chipRow}>
+                                {TURN_OPTIONS.map(opt => {
+                                    const active = prefs.turn === opt.id;
+                                    return (
+                                        <Pressable
+                                            key={opt.id}
+                                            onPress={() => changePrefs({ turn: opt.id })}
+                                            style={[
+                                                styles.setChip,
+                                                active
+                                                    ? { backgroundColor: colors.accent, borderColor: colors.accent }
+                                                    : { backgroundColor: colors.soft, borderColor: colors.border },
+                                            ]}
+                                        >
+                                            <T size={12} weight={active ? '800' : '600'} color={active ? colors.accentInk : colors.ink}>
+                                                {opt.label}
+                                            </T>
+                                        </Pressable>
+                                    );
+                                })}
+                            </View>
                         </View>
+
                         <View style={styles.setRow}>
-                            <T size={12.5} weight={700} color={colorScheme.ink} style={{ width: 44 }}>背景</T>
-                            {BG_OPTIONS.map(opt => {
-                                const active = prefs.bg === opt.id;
-                                return (
-                                    <Pressable key={opt.id} onPress={() => changePrefs({ bg: opt.id })} style={{ alignItems: 'center', marginRight: 12 }}>
-                                        <View style={[styles.bgDot, { backgroundColor: opt.color, borderColor: active ? colorScheme.ink : 'rgba(128,128,128,0.3)', borderWidth: active ? 2.5 : 1 }]} />
-                                        <T size={10} weight={active ? 800 : '500'} color={colorScheme.subtle} style={{ marginTop: 4 }}>{opt.label}</T>
-                                    </Pressable>
-                                );
-                            })}
+                            <T size={12.5} weight={700} color={colors.ink} style={styles.setLabel}>背景</T>
+                            <View style={styles.bgRow}>
+                                {BG_OPTIONS.map(opt => {
+                                    const active = prefs.bg === opt.id;
+                                    const swatch = opt.id === 'auto' ? themeSwatch : opt.color;
+                                    return (
+                                        <Pressable
+                                            key={opt.id}
+                                            onPress={() => changePrefs({ bg: opt.id })}
+                                            style={styles.bgOption}
+                                            accessibilityLabel={opt.label}
+                                        >
+                                            <View
+                                                style={[
+                                                    styles.bgDot,
+                                                    {
+                                                        backgroundColor: swatch,
+                                                        borderColor: active ? colors.accent : colors.border,
+                                                        borderWidth: active ? 2.5 : 1,
+                                                    },
+                                                ]}
+                                            >
+                                                {opt.id === 'auto' ? (
+                                                    <View style={[styles.bgAutoDot, { backgroundColor: theme.accent }]} />
+                                                ) : null}
+                                            </View>
+                                            <T
+                                                size={10}
+                                                weight={active ? '800' : '500'}
+                                                color={active ? colors.ink : colors.subtle}
+                                                numberOfLines={1}
+                                                style={{ marginTop: 5 }}
+                                            >
+                                                {opt.label}
+                                            </T>
+                                        </Pressable>
+                                    );
+                                })}
+                            </View>
                         </View>
-                        <View style={{ flexDirection: 'row', gap: 9, marginTop: 8 }}>
-                            <Pressable onPress={() => changePrefs({ bg: prefs.bg === 'dark' ? 'paper' : 'dark' })} style={[styles.wideBtn, { backgroundColor: colorScheme.ink }]}>
-                                <T size={13} weight={800} color={colorScheme.bg}>{prefs.bg === 'dark' ? '退出夜间' : '夜间模式'}</T>
-                            </Pressable>
-                        </View>
+
+                        <Pressable
+                            onPress={() => changePrefs({ bg: prefs.bg === 'dark' ? 'auto' : 'dark' })}
+                            style={[styles.wideBtn, { backgroundColor: colors.accent }]}
+                            accessibilityLabel={prefs.bg === 'dark' ? '退出夜间模式' : '切换夜间模式'}
+                        >
+                            <Icon name={prefs.bg === 'dark' ? 'sun' : 'moon'} size={16} color={colors.accentInk} strokeWidth={2} />
+                            <T size={13} weight={800} color={colors.accentInk} style={{ marginLeft: 7 }}>
+                                {prefs.bg === 'dark' ? '退出夜间模式' : '切换夜间模式'}
+                            </T>
+                        </Pressable>
                     </View>
                 </View>
             ) : null}
-        </SafeAreaView>
+        </View>
     );
 }
 
 const styles = StyleSheet.create({
-    topBar: { height: 52, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, borderBottomWidth: StyleSheet.hairlineWidth },
-    iconBtn: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center', borderRadius: 12 },
-    bottomBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingTop: 8, paddingBottom: 6, borderTopWidth: StyleSheet.hairlineWidth },
-    navBtn: { paddingHorizontal: 10, paddingVertical: 10, borderRadius: 12 },
-    progressTrack: { width: 106, height: 3, borderRadius: 2, marginTop: 5, overflow: 'hidden' },
-    progressFill: { height: 3, borderRadius: 2 },
-    center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-    errBtn: { paddingHorizontal: 18, paddingVertical: 10, borderRadius: 12 },
-    nextChapterBtn: { marginTop: 26, paddingVertical: 13, borderRadius: 14, borderWidth: 1, alignItems: 'center' },
-    readerPage: { position: 'relative' },
+    center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 },
+    errorBadge: { width: 54, height: 54, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+    errBtn: { paddingHorizontal: 20, paddingVertical: 11, borderRadius: 14 },
+    nextChapterBtn: { marginTop: 30, paddingVertical: 15, borderRadius: 16, borderWidth: 1, alignItems: 'center' },
+    readerPage: { position: 'relative', overflow: 'hidden' },
+    pageFooter: { position: 'absolute', left: 26, right: 26, flexDirection: 'row', alignItems: 'center' },
     tapZone: { position: 'absolute', top: 0, bottom: 0, width: '30%' },
-    sheet: { position: 'absolute', left: 0, right: 0, bottom: 0, borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingHorizontal: 18, paddingTop: 14 },
-    settingsSheet: { position: 'absolute', left: 0, right: 0, bottom: 0, borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingHorizontal: 18, paddingTop: 14, paddingBottom: 26 },
-    sheetHead: { flexDirection: 'row', alignItems: 'center', marginBottom: 10 },
-    dirRow: { height: 46, flexDirection: 'row', alignItems: 'center', borderBottomWidth: StyleSheet.hairlineWidth },
-    dirDot: { width: 6, height: 6, borderRadius: 3 },
-    setRow: { flexDirection: 'row', alignItems: 'center', marginTop: 14 },
-    stepBtn: { width: 34, height: 34, borderRadius: 11, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
-    setChip: { paddingHorizontal: 11, paddingVertical: 7, borderRadius: 10, marginRight: 7 },
-    bgDot: { width: 30, height: 30, borderRadius: 15 },
-    wideBtn: { flex: 1, alignItems: 'center', paddingVertical: 12, borderRadius: 13 },
+    tapCenter: { position: 'absolute', top: 0, bottom: 0, left: '30%', right: '30%' },
+
+    topFade: { position: 'absolute', left: 0, right: 0, top: 0 },
+    bottomFade: { position: 'absolute', left: 0, right: 0, bottom: 0 },
+    topBarRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14 },
+    glassBtn: {
+        width: 40,
+        height: 40,
+        borderRadius: 20,
+        borderWidth: 1,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    bottomOverlay: { position: 'absolute', left: 0, right: 0, bottom: 0, paddingHorizontal: 14 },
+    bottomCard: {
+        borderRadius: 22,
+        borderWidth: 1,
+        paddingHorizontal: 12,
+        paddingVertical: 11,
+    },
+    bottomRow: { flexDirection: 'row', alignItems: 'center' },
+    chNavBtn: {
+        height: 38,
+        paddingHorizontal: 12,
+        borderRadius: 13,
+        borderWidth: 1,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    bottomCenter: { flex: 1, marginHorizontal: 10, alignItems: 'center' },
+    progressTrack: { width: '100%', height: 3.5, borderRadius: 2, marginTop: 6, overflow: 'hidden' },
+    progressFill: { height: 3.5, borderRadius: 2 },
+
+    sheet: {
+        position: 'absolute',
+        left: 0,
+        right: 0,
+        bottom: 0,
+        borderTopLeftRadius: 28,
+        borderTopRightRadius: 28,
+        borderWidth: 1,
+        borderBottomWidth: 0,
+        paddingTop: 8,
+    },
+    settingsSheet: {
+        position: 'absolute',
+        left: 0,
+        right: 0,
+        bottom: 0,
+        borderTopLeftRadius: 28,
+        borderTopRightRadius: 28,
+        borderWidth: 1,
+        borderBottomWidth: 0,
+        paddingTop: 8,
+        paddingHorizontal: 18,
+    },
+    handle: { alignSelf: 'center', width: 38, height: 4, borderRadius: 2, opacity: 0.35, marginBottom: 10 },
+    sheetHead: { flexDirection: 'row', alignItems: 'center', marginBottom: 8, paddingHorizontal: 18 },
+    sheetClose: { width: 34, height: 34, borderRadius: 17, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+    dirRow: {
+        height: DIR_ROW_H - 4,
+        marginBottom: 4,
+        flexDirection: 'row',
+        alignItems: 'center',
+        borderRadius: 14,
+        paddingHorizontal: 10,
+        borderWidth: 1,
+        borderColor: 'transparent',
+    },
+    dirIndex: { width: 26, height: 26, borderRadius: 9, alignItems: 'center', justifyContent: 'center', marginRight: 10 },
+    dirDot: { width: 6, height: 6, borderRadius: 3, marginLeft: 8 },
+
+    setRow: { flexDirection: 'row', alignItems: 'center', marginTop: 13 },
+    setLabel: { width: 42 },
+    stepBtn: {
+        width: 52,
+        height: 40,
+        borderRadius: 14,
+        borderWidth: 1,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    chipRow: { flex: 1, flexDirection: 'row', gap: 7 },
+    setChip: {
+        flex: 1,
+        height: 36,
+        borderRadius: 12,
+        borderWidth: 1,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    bgRow: { flex: 1, flexDirection: 'row', justifyContent: 'space-between' },
+    bgOption: { alignItems: 'center', width: 54 },
+    bgDot: { width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center' },
+    bgAutoDot: { width: 10, height: 10, borderRadius: 5 },
+    wideBtn: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        paddingVertical: 13,
+        borderRadius: 15,
+        marginTop: 16,
+    },
 });

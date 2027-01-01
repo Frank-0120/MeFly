@@ -9,7 +9,7 @@ import `fun`.upup.musicfree.cast.dlna.UpnpDevice
 import `fun`.upup.musicfree.specs.NativeCastSpec
 
 /**
- * DLNA 投放的桥：只做参数 / 事件转换，规则都在 [CastController]。
+ * DLNA 投放的桥：只做参数 / 事件转换，规则都在 [CastController]（音频）与 [VideoCastController]（追剧）
  * 契约见 src/native/specs/NativeCast.ts；NativeCastSpec 由 codegen 生成，首次 build 后才存在
  */
 @ReactModule(name = NativeCastModule.NAME)
@@ -31,9 +31,19 @@ class NativeCastModule(reactContext: ReactApplicationContext) : NativeCastSpec(r
             emitOnLanChange(Arguments.createMap().apply { putBoolean("available", available) })
     }
 
+    private val videoListener = object : VideoCastController.Listener {
+        override fun onDevices(devices: List<UpnpDevice>, searching: Boolean) =
+            emitOnVideoDevices(videoDevicesEvent(devices, searching))
+
+        override fun onState(state: VideoCastController.State) =
+            emitOnVideoState(videoStateEvent(state))
+    }
+
     init {
         CastController.init(reactContext)
         CastController.setListener(listener)
+        VideoCastController.init(reactContext)
+        VideoCastController.setListener(videoListener)
     }
 
     override fun startDiscovery() = CastController.startDiscovery()
@@ -68,8 +78,32 @@ class NativeCastModule(reactContext: ReactApplicationContext) : NativeCastSpec(r
 
     override fun getDiagnostics(promise: Promise) = promise.resolve(CastController.diagnostics())
 
+    // ---- 追剧投屏 ----
+
+    override fun startVideoDiscovery() = VideoCastController.startDiscovery()
+
+    override fun stopVideoDiscovery() = VideoCastController.stopDiscovery()
+
+    override fun castVideo(udn: String, url: String, title: String, durationSec: Double, promise: Promise) =
+        VideoCastController.cast(
+            udn,
+            url,
+            title,
+            durationSec.toInt(),
+            { promise.resolve(null) },
+            { code, message -> promise.reject(code, message) },
+        )
+
+    override fun stopVideoCast(promise: Promise) {
+        VideoCastController.stopCast()
+        promise.resolve(null)
+    }
+
+    override fun getVideoState(promise: Promise) = promise.resolve(videoStateEvent(VideoCastController.state()))
+
     override fun invalidate() {
         CastController.clearListener(listener)
+        VideoCastController.clearListener(videoListener)
         super.invalidate()
     }
 
@@ -103,6 +137,33 @@ class NativeCastModule(reactContext: ReactApplicationContext) : NativeCastSpec(r
         putString("format", s.format)
         putDouble("remoteVolume", s.remoteVolume.toDouble())
         putDouble("latencyMs", s.latencyMs.toDouble())
+    }
+
+    private fun videoDevicesEvent(devices: List<UpnpDevice>, searching: Boolean): WritableMap {
+        val list = Arguments.createArray()
+        devices.forEach { d ->
+            list.pushMap(
+                Arguments.createMap().apply {
+                    putString("udn", d.udn)
+                    putString("name", d.name)
+                    putString("manufacturer", d.manufacturer)
+                    putString("model", d.model)
+                },
+            )
+        }
+        return Arguments.createMap().apply {
+            putArray("devices", list)
+            putBoolean("searching", searching)
+        }
+    }
+
+    private fun videoStateEvent(s: VideoCastController.State): WritableMap = Arguments.createMap().apply {
+        putString("state", s.phase)
+        putString("udn", s.udn)
+        putString("name", s.name)
+        putString("title", s.title)
+        putString("url", s.url)
+        putString("message", s.message)
     }
 
     companion object {

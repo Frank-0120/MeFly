@@ -64,6 +64,8 @@ export function DramaConfigPage({
     const [qualityOpen, setQualityOpen] = useState(false);
     const quality = normalizeDramaQuality(getSetting('drama_default_quality', 'auto'));
     const autoPlay = getSetting('drama_autoplay', '1') !== '0';
+    const pipEnabled = getSetting('drama_pip_enabled', '1') !== '0';
+    const backgroundPlay = getSetting('drama_background_play', '0') === '1';
     const bili = useMemo(() => getBiliAuth(), [dbVer]);
     const inkIconBg = p.ink;
     const inkIconColor = p.mode === 'dark' ? '#121212' : '#FFFFFF';
@@ -119,6 +121,36 @@ export function DramaConfigPage({
                             <Switch
                                 value={autoPlay}
                                 onValueChange={v => setSetting('drama_autoplay', v ? '1' : '0')}
+                                trackColor={{ false: p.line2, true: p.ink }}
+                                thumbColor="#FFFFFF"
+                            />
+                        }
+                        last
+                    />
+                </Group>
+
+                <Group label="小窗与后台">
+                    <SettingRow
+                        icon="tv"
+                        label="小窗播放"
+                        hint="离开应用时自动切到系统画中画继续播放；回到应用自动恢复"
+                        right={
+                            <Switch
+                                value={pipEnabled}
+                                onValueChange={v => setSetting('drama_pip_enabled', v ? '1' : '0')}
+                                trackColor={{ false: p.line2, true: p.ink }}
+                                thumbColor="#FFFFFF"
+                            />
+                        }
+                    />
+                    <SettingRow
+                        icon="headphones"
+                        label="切屏播放"
+                        hint="切到其他应用或锁屏后继续播放声音；小窗开启时，回桌面优先进入小窗"
+                        right={
+                            <Switch
+                                value={backgroundPlay}
+                                onValueChange={v => setSetting('drama_background_play', v ? '1' : '0')}
                                 trackColor={{ false: p.line2, true: p.ink }}
                                 thumbColor="#FFFFFF"
                             />
@@ -512,7 +544,7 @@ export function MusicConfigPage({
     const autoSearchLyric = !!read('lyric.autoSearchLyric', false);
     const floatingLyric = !!read('floatingLyric.enabled', false);
     const floatingMode = String(read('floatingLyric.mode', 'desktop'));
-    const sessionLyric = !!read('sessionLyric.enabled', false);
+    const sessionLyric = !!read('sessionLyric.enabled', true);
     const sortMode = String(read('playlist.defaultMusicSortMode', 'addedAtDesc'));
     const maxHistoryLen = Number(read('basic.maxHistoryLen', 50));
     const defaultView = String(read('musicDetail.defaultView', 'cover'));
@@ -791,15 +823,11 @@ export function MusicConfigPage({
                                 { label: '状态栏条', value: 'statusBar' },
                             ], v => write('floatingLyric.mode', v))
                         }
-                        last
                     />
-                </Group>
-
-                <Group label="车机与蓝牙">
                     <SettingRow
                         icon="tv"
-                        label="显示歌词"
-                        hint="开启后，车机、蓝牙设备、锁屏和播放通知会用当前这句歌词替代歌名"
+                        label="原生媒体歌词（超级岛 / 锁屏）"
+                        hint="默认开启：系统媒体卡片与超级岛展开态会显示当前歌词，车机、蓝牙、锁屏与播放通知同步生效；关闭后恢复显示歌名"
                         right={
                             <Switch
                                 value={sessionLyric}

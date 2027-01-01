@@ -450,6 +450,7 @@ export function SettingRow({
     icon,
     label,
     hint,
+    hintNumberOfLines,
     value,
     onPress,
     right,
@@ -462,6 +463,7 @@ export function SettingRow({
     icon?: IconName;
     label: string;
     hint?: string;
+    hintNumberOfLines?: number;
     value?: string;
     onPress?: () => void;
     right?: ReactNode;
@@ -492,7 +494,11 @@ export function SettingRow({
             ) : null}
             <View style={{ flex: 1 }}>
                 <T size={15} weight="600" color={danger ? p.danger : p.ink}>{label}</T>
-                {hint ? <T size={11.5} color={p.muted} style={{ marginTop: 2 }}>{hint}</T> : null}
+                {hint ? (
+                    <T size={11.5} color={p.muted} numberOfLines={hintNumberOfLines} style={{ marginTop: 2 }}>
+                        {hint}
+                    </T>
+                ) : null}
             </View>
             {badge ? (
                 <View style={{ backgroundColor: p.accentSoft, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2, marginRight: 8 }}>

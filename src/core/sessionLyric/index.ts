@@ -116,7 +116,7 @@ export class SessionLyric implements ISessionLyric {
     }
 
     #syncEnabled(force = false): void {
-        const enabled = this.#config.get('sessionLyric.enabled') ?? false;
+        const enabled = this.#config.get('sessionLyric.enabled') ?? true;
         if (enabled === this.#enabled && !force) {
             return;
         }

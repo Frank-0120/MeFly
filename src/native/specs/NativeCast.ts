@@ -52,6 +52,30 @@ export interface CastLanEvent {
     available: boolean;
 }
 
+/** 追剧投屏设备（只需要 AVTransport，不要求可调音量） */
+export interface VideoCastDevice {
+    udn: string;
+    name: string;
+    manufacturer: string;
+    model: string;
+}
+
+export interface VideoCastDevicesEvent {
+    devices: VideoCastDevice[];
+    searching: boolean;
+}
+
+/** 追剧投屏状态：idle | connecting | casting */
+export interface VideoCastStateEvent {
+    state: string;
+    udn: string;
+    name: string;
+    title: string;
+    url: string;
+    /** 失败时的说明，正常为空串 */
+    message: string;
+}
+
 export interface Spec extends TurboModule {
     /** 开始持续搜索（约 10 秒一轮），直到 stopDiscovery；局域网不可用时不搜 */
     startDiscovery(): void;
@@ -77,6 +101,16 @@ export interface Spec extends TurboModule {
     readonly onState: CodegenTypes.EventEmitter<CastStateEvent>;
     readonly onEnded: CodegenTypes.EventEmitter<CastEndedEvent>;
     readonly onLanChange: CodegenTypes.EventEmitter<CastLanEvent>;
+
+    // ---- 追剧投屏（只投视频直链，与音频投放互不影响） ----
+    startVideoDiscovery(): void;
+    stopVideoDiscovery(): void;
+    /** 把剧集直链投到电视：SetAVTransportURI + Play；成功后 resolve */
+    castVideo(udn: string, url: string, title: string, durationSec: number): Promise<void>;
+    stopVideoCast(): Promise<void>;
+    getVideoState(): Promise<VideoCastStateEvent>;
+    readonly onVideoDevices: CodegenTypes.EventEmitter<VideoCastDevicesEvent>;
+    readonly onVideoState: CodegenTypes.EventEmitter<VideoCastStateEvent>;
 }
 
 export default TurboModuleRegistry.get<Spec>('NativeCast');

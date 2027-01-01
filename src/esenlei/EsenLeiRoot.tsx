@@ -136,6 +136,7 @@ function RootInner() {
     const [phase, setPhase] = useState<'splash' | 'onboarding' | 'app'>('splash');
     const [dramaPlayer, setDramaPlayer] = useState<DramaPlayRequest | null>(null);
     const [dramaResume, setDramaResume] = useState<DramaProgress | null>(null);
+    const [musicEntryTick, setMusicEntryTick] = useState(0);
     const [novelImmersive, setNovelImmersive] = useState(false);
     const onNovelReaderChange = useCallback((open: boolean) => setNovelImmersive(open), []);
 
@@ -166,6 +167,7 @@ function RootInner() {
         }
         tabRef.current = next;
         setTab(next);
+        if (next === 'music') setMusicEntryTick(t => t + 1);
         setVisitedTabs(prev => (prev.includes(next) ? prev : [...prev, next]));
     };
 
@@ -386,6 +388,7 @@ function RootInner() {
                         <MusicScreen
                             active={!modalAboveTabs && tab === 'music' && !drawerOpen && subStack.length === 0}
                             onOpenSettings={() => openFromToolbox('musicConfig')}
+                            entryTick={musicEntryTick}
                         />
                     ) : null}
                     {id === 'drama' ? (
@@ -459,7 +462,7 @@ function RootInner() {
                 renderDrawerContent={() => <SettingsDrawer onSelect={openSub} />}
             >
                 <View style={{ flex: 1 }}>
-                    <View style={{ flex: 1, paddingTop: insets.top }}>
+                    <View style={{ flex: 1, paddingTop: novelImmersive ? 0 : insets.top }}>
                         <PagerView
                             key={pagerKey}
                             ref={pagerRef}

@@ -251,7 +251,7 @@ export const configDefaults: Partial<ConfigSchema> = {
     'floatingLyric.statusBar.positionY': 0,
     'floatingLyric.statusBar.positionX': 0.5,
     'floatingLyric.statusBar.textShadow': true,
-    'sessionLyric.enabled': false,
+    'sessionLyric.enabled': true,
     // audioEffect.eqEnabled 默认关；eqGains/eqPreset 不列默认 → 读回 undefined，setup 按设备段数拉平并落库
     'audioEffect.eqEnabled': false,
     // audioEffect.eq / effect / boost / packs 不列默认：读回 undefined 时由 core/audioEffect 回落平直 / 无 / 0 / 重建

@@ -54,7 +54,8 @@ export type IconName =
     | 'headphones'
     | 'expand'
     | 'shrink'
-    | 'pin';
+    | 'pin'
+    | 'cast';
 
 type Props = { name: IconName; size?: number; color?: string; strokeWidth?: number };
 
@@ -489,6 +490,16 @@ export function Icon({ name, size = 22, color = '#1B1B1A', strokeWidth = 1.8 }: 
                 <>
                     <Path d="M9 3.5h6l-1 6 3 3V15H7v-2.5l3-3z" {...common} />
                     <Line x1="12" y1="15" x2="12" y2="21" {...common} />
+                </>
+            );
+            break;
+        case 'cast':
+            body = (
+                <>
+                    <Path d="M3 17V7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-4" {...common} />
+                    <Path d="M3 14.5a6.5 6.5 0 0 1 6.5 6.5" {...common} />
+                    <Path d="M3 10.5A10.5 10.5 0 0 1 13.5 21" {...common} />
+                    <Circle cx="3.2" cy="20.8" r="0.7" fill={color} stroke="none" />
                 </>
             );
             break;

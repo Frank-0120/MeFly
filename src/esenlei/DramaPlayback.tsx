@@ -2,7 +2,7 @@ import { useVideoPlayer } from 'expo-video';
 import React, { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AppState } from 'react-native';
 
-import { getSetting, listDramaProgress, saveDramaProgress, setSetting } from './db';
+import { getSetting, listDramaProgress, saveDramaProgress, setSetting, useDbVersion } from './db';
 import { fetchDramaPlay, normalizeDramaQuality, type DramaDetail, type PlayInfo } from './drama';
 
 import type { DramaSource } from './dramaSources';
@@ -45,6 +45,9 @@ type DramaPlaybackApi = {
     setFullscreenActive: (active: boolean) => void;
     canCycleQuality: () => boolean;
     currentQuality: () => string;
+    /** 设置 → 追剧 → 小窗与后台：小窗播放（默认开）/ 切屏播放（默认关） */
+    pipEnabled: boolean;
+    backgroundPlay: boolean;
 };
 
 const DramaPlaybackContext = createContext<DramaPlaybackApi | null>(null);
@@ -61,6 +64,12 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
     const vp = useVideoPlayer(null, player => {
         player.loop = false;
         player.timeUpdateEventInterval = 0.25;
+        // 长按 3 倍速与倍速播放时保持原音高，避免听起来像“音效”
+        try {
+            player.preservesPitch = true;
+        } catch {
+            // ignore
+        }
     });
 
     const [session, setSession] = useState<DramaPlaybackSession | null>(null);
@@ -72,6 +81,24 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
     const [current, setCurrent] = useState(0);
     const [duration, setDuration] = useState(0);
     const [speed, setSpeed] = useState(1);
+    const dbVer = useDbVersion();
+    const pipEnabled = getSetting('drama_pip_enabled', '1') !== '0';
+    const backgroundPlay = getSetting('drama_background_play', '0') === '1';
+
+    // 切屏播放：开启时绑定前台播放服务并显示媒体通知，退到后台/锁屏后音频继续；关闭恢复默认后台暂停
+    useEffect(() => {
+        try {
+            if (backgroundPlay) {
+                vp.staysActiveInBackground = true;
+                vp.showNowPlayingNotification = true;
+            } else {
+                vp.showNowPlayingNotification = false;
+                vp.staysActiveInBackground = false;
+            }
+        } catch {
+            // 旧原生实现不支持时保持默认行为
+        }
+    }, [vp, backgroundPlay, dbVer]);
 
     const sessionRef = useRef<DramaPlaybackSession | null>(null);
     const seqRef = useRef(0);
@@ -483,6 +510,8 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
         setFullscreenActive,
         canCycleQuality: () => sessionRef.current?.source.kind === 'bili',
         currentQuality: () => sessionRef.current?.qualityPref || 'auto',
+        pipEnabled,
+        backgroundPlay,
     };
 
     return <DramaPlaybackContext.Provider value={api}>{children}</DramaPlaybackContext.Provider>;

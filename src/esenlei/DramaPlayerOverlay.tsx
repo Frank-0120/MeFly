@@ -18,11 +18,14 @@ import {
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { nativeVideoCast, type VideoCastDevice, type VideoCastState } from '../native/cast';
+
 import { fetchDanmaku, type DanmakuItem } from './bili';
 import { getSetting, setSetting } from './db';
 import { enqueueDramaDownload } from './dramaDownloads';
 import { useDramaPlayback } from './DramaPlayback';
 import { Icon } from './icons';
+import { usePalette } from './theme';
 import { T } from './ui';
 
 import type { DramaDetail, PlayInfo } from './drama';
@@ -363,15 +366,30 @@ function PlayerStage({
     const [controlsTick, setControlsTick] = useState(0);
     const [boosting, setBoosting] = useState(false);
     const boostingRef = useRef(false);
-    const [hud, setHud] = useState<{ kind: 'bright' | 'vol' | 'speed' | 'fit'; value?: number; label?: string } | null>(null);
+    const [hud, setHud] = useState<{
+        kind: 'bright' | 'vol' | 'speed' | 'fit' | 'play' | 'pause';
+        value?: number;
+        label?: string;
+    } | null>(null);
+    const [seekHud, setSeekHud] = useState<{ ratio: number; delta: number } | null>(null);
     const hudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const [fitMode, setFitMode] = useState<DramaFitMode>(() => loadDramaFitMode());
     const brightRef = useRef(1);
-    const swipeRef = useRef<{ active: boolean; side: 'bright' | 'vol'; start: number }>({
-        active: false,
-        side: 'vol',
-        start: 0,
-    });
+    const swipeRef = useRef<{
+        active: boolean;
+        mode: 'none' | 'seek' | 'bright' | 'vol';
+        startX: number;
+        startRatio: number;
+        startVal: number;
+        targetRatio: number | null;
+    }>({ active: false, mode: 'none', startX: 0, startRatio: 0, startVal: 0, targetRatio: null });
+
+    // 投屏：只投当前剧集的 http(s) 直链，电视和手机在同一局域网内由电视自行拉流
+    const [castOpen, setCastOpen] = useState(false);
+    const [castDevices, setCastDevices] = useState<VideoCastDevice[]>([]);
+    const [castSearching, setCastSearching] = useState(false);
+    const [castState, setCastState] = useState<VideoCastState | null>(null);
+    const [castBusy, setCastBusy] = useState(false);
 
     const showHud = (next: NonNullable<typeof hud>) => {
         setHud(next);
@@ -410,6 +428,8 @@ function PlayerStage({
                     // ignore
                 }
             }
+            nativeVideoCast.stopDiscovery();
+            nativeVideoCast.stop().catch(() => {});
         };
          
     }, []);
@@ -453,6 +473,37 @@ function PlayerStage({
 
     const showNoticeRef = useRef(onNotice);
     showNoticeRef.current = onNotice;
+
+    // 投屏设备 / 状态订阅；离开全屏时停止搜索并停止电视端播放
+    useEffect(() => {
+        const offDevices = nativeVideoCast.onDevices((devices, searching) => {
+            setCastDevices(devices);
+            setCastSearching(searching);
+        });
+        const offState = nativeVideoCast.onState(state => {
+            setCastState(state);
+        });
+        nativeVideoCast
+            .getState()
+            .then(state => setCastState(state))
+            .catch(() => {});
+        return () => {
+            offDevices();
+            offState();
+            nativeVideoCast.stopDiscovery();
+            nativeVideoCast.stop().catch(() => {});
+        };
+    }, []);
+
+    // 切换剧集（手动选集 / 自动连播 / 切源）后停止旧剧集的投屏
+    useEffect(() => {
+        if (castState?.phase === 'casting' && castState.url && castState.url !== info.url) {
+            nativeVideoCast.stop().catch(() => {});
+            setCastState(null);
+            showNoticeRef.current('已切换剧集，投屏已停止');
+        }
+    }, [info.url, castState?.phase, castState?.url]);
+
     const handleDanmakuToggle = () => {
         if (!danmakuSupported) {
             showNoticeRef.current('暂无弹幕');
@@ -555,12 +606,12 @@ function PlayerStage({
         return () => clearInterval(timer);
     }, [danmaku, danmakuOn, isLandscape, info.url, vp]);
 
-    // 控制栏自动隐藏：播放中 3.6 秒无操作收起；暂停 / 播完 / 打开倍速或选集面板时保持显示
+    // 控制栏自动隐藏：播放中 3.6 秒无操作收起；暂停 / 播完 / 打开倍速、选集、投屏面板或横滑调进度时保持显示
     useEffect(() => {
-        if (!controlsVisible || !playing || ended || speedMenuOpen || epSheetOpen) return;
+        if (!controlsVisible || !playing || ended || speedMenuOpen || epSheetOpen || castOpen || seekHud) return;
         const timer = setTimeout(() => setControlsVisible(false), 3600);
         return () => clearTimeout(timer);
-    }, [controlsVisible, playing, ended, speedMenuOpen, epSheetOpen, controlsTick]);
+    }, [controlsVisible, playing, ended, speedMenuOpen, epSheetOpen, castOpen, seekHud, controlsTick]);
 
     const bumpControls = () => {
         setControlsVisible(true);
@@ -595,21 +646,110 @@ function PlayerStage({
         setControlsVisible(false);
     };
 
+    // ---- 投屏（只投当前剧集直链） ----
+    const castBlockedReason =
+        detail.isBili || source.kind === 'bili'
+            ? 'B 站剧集为分片流，暂不支持投屏'
+            : !/^https?:\/\//i.test(info.url) || /\.mpd(\?|$)/i.test(info.url)
+              ? '当前剧集不是可直链的视频源，暂不支持投屏'
+              : '';
+    const castActive = castState?.phase === 'casting';
+
+    const openCast = () => {
+        if (castBlockedReason) {
+            showNoticeRef.current(castBlockedReason);
+            return;
+        }
+        bumpControls();
+        setSpeedMenuOpen(false);
+        setCastOpen(true);
+        setCastDevices([]);
+        setCastSearching(true);
+        nativeVideoCast.startDiscovery();
+    };
+
+    const closeCast = () => {
+        setCastOpen(false);
+        nativeVideoCast.stopDiscovery();
+    };
+
+    const refreshCast = () => {
+        nativeVideoCast.stopDiscovery();
+        setCastDevices([]);
+        setCastSearching(true);
+        nativeVideoCast.startDiscovery();
+    };
+
+    const pickCastDevice = async (device: VideoCastDevice) => {
+        if (castBusy) return;
+        setCastBusy(true);
+        try {
+            await nativeVideoCast.castVideo(
+                device.udn,
+                info.url,
+                `${detail.title} · ${epTitle(detail, epIndex)}`,
+                Math.round(ep?.durationSec || 0),
+            );
+            pb.persistNow(pb.current);
+            try {
+                vp.pause();
+            } catch {
+                // ignore
+            }
+            setCastOpen(false);
+            nativeVideoCast.stopDiscovery();
+            showNoticeRef.current(`已投屏到「${device.name}」`);
+        } catch (e) {
+            const code = (e as { code?: string } | null)?.code;
+            const msg =
+                code === 'LAN_LOST'
+                    ? '请先连接 Wi-Fi，并确认电视和手机在同一局域网'
+                    : e instanceof Error && e.message
+                      ? e.message.replace(/^.*?:\s*/, '') || '投屏失败，请重试'
+                      : '投屏失败，请重试';
+            showNoticeRef.current(msg);
+        } finally {
+            setCastBusy(false);
+        }
+    };
+
+    const stopCast = () => {
+        nativeVideoCast.stop().catch(() => {});
+        setCastState(null);
+        showNoticeRef.current('已停止投屏');
+        try {
+            vp.play();
+        } catch {
+            // ignore
+        }
+    };
+
     const surfaceRef = useRef({
         tap: () => {},
+        doubleTap: () => {},
         boostStart: () => {},
         boostEnd: () => {},
-        panStart: (_x: number) => {},
-        panMove: (_dy: number) => {},
+        panBegin: (_x: number) => {},
+        panMove: (_dx: number, _dy: number) => {},
         panEnd: () => {},
     });
     surfaceRef.current = {
         tap: handleSurfaceTap,
+        doubleTap: () => {
+            const willPlay = !pb.playing;
+            pb.togglePlay();
+            showHud({ kind: willPlay ? 'play' : 'pause' });
+        },
         boostStart: () => {
             if (boostingRef.current) return;
             if (!vp.playing) return;
             boostingRef.current = true;
             setBoosting(true);
+            try {
+                vp.preservesPitch = true;
+            } catch {
+                // 不支持音高校正时仍继续设置倍速
+            }
             try {
                 vp.playbackRate = 3;
             } catch {
@@ -629,39 +769,76 @@ function PlayerStage({
             if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
             hudTimerRef.current = setTimeout(() => setHud(null), 400);
         },
-        panStart: (x: number) => {
-            const side: 'bright' | 'vol' = x < winWidth / 2 ? 'bright' : 'vol';
-            const start =
-                side === 'bright'
-                    ? brightRef.current
-                    : Math.min(1, Math.max(0, Number(vp.volume) || 0));
-            swipeRef.current = { active: true, side, start };
-            setControlsVisible(false);
-            showHud({ kind: side, value: start });
+        panBegin: (x: number) => {
+            const d = duration || ep?.durationSec || 0;
+            swipeRef.current = {
+                active: false,
+                mode: 'none',
+                startX: x,
+                startRatio: d > 0 ? clampRatio(current / d) : 0,
+                startVal: 0,
+                targetRatio: null,
+            };
         },
-        panMove: (dy: number) => {
+        panMove: (dx: number, dy: number) => {
             const g = swipeRef.current;
-            if (!g.active) return;
-            const val = Math.min(1, Math.max(0, g.start - dy / (winHeight * 0.68)));
-            if (g.side === 'bright') {
-                brightRef.current = val;
-                try {
-                    Orientation?.setBrightness?.(val);
-                } catch {
-                    // ignore
-                }
-            } else {
-                try {
-                    vp.volume = val;
-                } catch {
-                    // ignore
+            const d = duration || ep?.durationSec || 0;
+            if (!g.active) {
+                if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+                // 横向优先识别为调进度；其余按左右半屏区分亮度 / 音量
+                if (Math.abs(dx) > Math.abs(dy) * 1.12) {
+                    if (d <= 0) return;
+                    g.active = true;
+                    g.mode = 'seek';
+                    g.startRatio = clampRatio(current / d);
+                    g.targetRatio = g.startRatio;
+                } else {
+                    const side: 'bright' | 'vol' = g.startX < winWidth / 2 ? 'bright' : 'vol';
+                    g.active = true;
+                    g.mode = side;
+                    g.startVal =
+                        side === 'bright'
+                            ? brightRef.current
+                            : Math.min(1, Math.max(0, Number(vp.volume) || 0));
+                    setControlsVisible(false);
+                    showHud({ kind: side, value: g.startVal });
                 }
             }
-            showHud({ kind: g.side, value: val });
+            if (g.mode === 'seek') {
+                const span = Math.max(240, winWidth * 0.72);
+                const r = clampRatio(g.startRatio + dx / span);
+                g.targetRatio = r;
+                setSeekHud({ ratio: r, delta: Math.round((r - g.startRatio) * d) });
+                return;
+            }
+            if (g.mode === 'bright' || g.mode === 'vol') {
+                const val = Math.min(1, Math.max(0, g.startVal - dy / (winHeight * 0.68)));
+                if (g.mode === 'bright') {
+                    brightRef.current = val;
+                    try {
+                        Orientation?.setBrightness?.(val);
+                    } catch {
+                        // ignore
+                    }
+                } else {
+                    try {
+                        vp.volume = val;
+                    } catch {
+                        // ignore
+                    }
+                }
+                showHud({ kind: g.mode, value: val });
+            }
         },
         panEnd: () => {
-            if (!swipeRef.current.active) return;
-            swipeRef.current.active = false;
+            const g = swipeRef.current;
+            if (g.active && g.mode === 'seek' && g.targetRatio != null) {
+                pb.seekToRatio(g.targetRatio);
+            }
+            g.active = false;
+            g.mode = 'none';
+            g.targetRatio = null;
+            setSeekHud(null);
         },
     };
 
@@ -669,23 +846,35 @@ function PlayerStage({
         () =>
             Gesture.Race(
                 Gesture.Pan()
-                    .minDistance(14)
+                    .minDistance(12)
                     .runOnJS(true)
-                    .onStart((e: any) => surfaceRef.current.panStart(e.x))
-                    .onUpdate((e: any) => surfaceRef.current.panMove(e.translationY))
+                    .onBegin((e: any) => surfaceRef.current.panBegin(e.x))
+                    .onUpdate((e: any) =>
+                        surfaceRef.current.panMove(e.translationX, e.translationY),
+                    )
                     .onFinalize(() => surfaceRef.current.panEnd()),
                 Gesture.LongPress()
                     .minDuration(450)
-                    .maxDistance(14)
+                    .maxDistance(12)
                     .runOnJS(true)
                     .onStart(() => surfaceRef.current.boostStart())
                     .onFinalize(() => surfaceRef.current.boostEnd()),
-                Gesture.Tap()
-                    .maxDuration(280)
-                    .runOnJS(true)
-                    .onEnd((_e: any, success: boolean) => {
-                        if (success) surfaceRef.current.tap();
-                    }),
+                Gesture.Exclusive(
+                    Gesture.Tap()
+                        .numberOfTaps(2)
+                        .maxDuration(260)
+                        .maxDelay(220)
+                        .runOnJS(true)
+                        .onEnd((_e: any, success: boolean) => {
+                            if (success) surfaceRef.current.doubleTap();
+                        }),
+                    Gesture.Tap()
+                        .maxDuration(260)
+                        .runOnJS(true)
+                        .onEnd((_e: any, success: boolean) => {
+                            if (success) surfaceRef.current.tap();
+                        }),
+                ),
             ),
         [],
     );
@@ -774,6 +963,13 @@ function PlayerStage({
             >
                 <Icon name="download" size={18} color="#FFFFFF" strokeWidth={2} />
             </Pressable>
+            <Pressable
+                onPress={openCast}
+                style={styles.ctlBtn}
+                accessibilityLabel="投屏到电视"
+            >
+                <Icon name="cast" size={19} color={castActive ? '#7CF2C4' : '#FFFFFF'} strokeWidth={2} />
+            </Pressable>
             <View style={{ flex: 1 }} />
             <Pressable onPress={press(() => onCycleQuality(current))} style={styles.ctlTextBtn} accessibilityLabel="清晰度">
                 <T size={12} weight="800" color="#FFFFFF">{info.qualityLabel || '清晰度'}</T>
@@ -824,7 +1020,14 @@ function PlayerStage({
 
     const videoBody = (
         <>
-            <VideoView player={vp} style={StyleSheet.absoluteFill} nativeControls={false} contentFit={fitMode} />
+            <VideoView
+                player={vp}
+                style={StyleSheet.absoluteFill}
+                nativeControls={false}
+                contentFit={fitMode}
+                startsPictureInPictureAutomatically={pb.pipEnabled}
+                onPictureInPictureStart={() => setControlsVisible(false)}
+            />
             {danmakuActive && activeDanmaku.length > 0 ? (
                 <DanmakuLayer
                     comments={activeDanmaku}
@@ -844,6 +1047,8 @@ function PlayerStage({
                             <T size={14} weight="800" color="#FFFFFF">{`画面 · ${hud.label ?? ''}`}</T>
                         ) : hud.kind === 'speed' ? (
                             <T size={14} weight="800" color="#FFFFFF">3× 倍速中</T>
+                        ) : hud.kind === 'play' || hud.kind === 'pause' ? (
+                            <Icon name={hud.kind} size={26} color="#FFFFFF" strokeWidth={2.2} />
                         ) : (
                             <>
                                 <Icon name={hud.kind === 'bright' ? 'sun' : 'headphones'} size={18} color="#FFFFFF" strokeWidth={2} />
@@ -852,6 +1057,25 @@ function PlayerStage({
                                 </T>
                             </>
                         )}
+                    </View>
+                </View>
+            ) : null}
+            {seekHud ? (
+                <View pointerEvents="none" style={styles.hudWrap}>
+                    <View style={styles.hudCard}>
+                        <View style={{ alignItems: 'center' }}>
+                            <T size={18} weight="800" color="#FFFFFF" style={{ fontVariant: ['tabular-nums'] }}>
+                                {fmtTime(seekHud.ratio * (duration || ep?.durationSec || 0))}
+                            </T>
+                            <T
+                                size={10.5}
+                                weight="700"
+                                color="rgba(255,255,255,0.7)"
+                                style={{ marginTop: 2, fontVariant: ['tabular-nums'] }}
+                            >
+                                {`${seekHud.delta >= 0 ? '+' : '-'}${Math.abs(seekHud.delta)}s  /  ${fmtTime(duration || ep?.durationSec || 0)}`}
+                            </T>
+                        </View>
                     </View>
                 </View>
             ) : null}
@@ -946,12 +1170,44 @@ function PlayerStage({
                     )}
                 </View>
             ) : null}
+            {castActive ? (
+                <View
+                    pointerEvents="box-none"
+                    style={[
+                        styles.castBannerWrap,
+                        { top: Math.max(insets.top + 8, 10), right: Math.max(insets.right + 14, 14) },
+                    ]}
+                >
+                    <View style={styles.castBanner}>
+                        <Icon name="cast" size={14} color="#7CF2C4" strokeWidth={2.2} />
+                        <T size={11.5} weight="700" color="#FFFFFF" numberOfLines={1} style={{ maxWidth: 170 }}>
+                            正在投屏 · {castState?.name || '电视'}
+                        </T>
+                        <Pressable onPress={stopCast} hitSlop={8} style={styles.castStopBtn} accessibilityLabel="停止投屏">
+                            <T size={10.5} weight="800" color="#111318">停止</T>
+                        </Pressable>
+                    </View>
+                </View>
+            ) : null}
         </>
     );
 
     return (
         <View style={styles.stageRoot}>
             {videoBody}
+            {castOpen ? (
+                <CastSheet
+                    devices={castDevices}
+                    searching={castSearching}
+                    state={castState}
+                    busy={castBusy}
+                    title={detail.title}
+                    onPick={pickCastDevice}
+                    onClose={closeCast}
+                    onRefresh={refreshCast}
+                    onStop={stopCast}
+                />
+            ) : null}
         </View>
     );
 }
@@ -1049,26 +1305,45 @@ function EpisodeSheet({
     onSelect: (i: number) => void;
     onClose: () => void;
 }) {
+    const { width: winWidth } = useWindowDimensions();
+    const insets = useSafeAreaInsets();
+    const p = usePalette();
+    const panelW = Math.min(360, Math.max(200, Math.round(winWidth * 0.34)));
+    const gap = 6;
+    const pad = 12;
+    // 面板自身左右各有 1px 边框，先扣掉再分 3 列，否则个别宽度下第 3 个会换行变成 2 列
+    const colW = Math.floor((panelW - pad * 2 - 2 - gap * 2) / 3);
     return (
         <View style={StyleSheet.absoluteFill}>
             <Pressable
                 onPress={onClose}
-                style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.55)' }]}
+                style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.18)' }]}
             />
-            <View style={[styles.epSheet, { paddingBottom: bottomInset + 14 }]}>
+            <View
+                style={[
+                    styles.epSheet,
+                    {
+                        width: panelW,
+                        right: Math.max(12, insets.right + 12),
+                        top: Math.max(12, insets.top + 12),
+                        bottom: Math.max(12, bottomInset + 12),
+                        padding: pad,
+                    },
+                ]}
+            >
                 <View style={styles.epSheetHead}>
-                    <View style={{ flex: 1 }}>
-                        <T size={16} weight="800" color="#FFFFFF">选集</T>
-                        <T size={11} color="rgba(255,255,255,0.5)" style={{ marginTop: 2 }}>
-                            {detail.title} · 共 {detail.episodes.length} 集
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                        <T size={15} weight="800" color="#FFFFFF">选集</T>
+                        <T size={10.5} color="rgba(255,255,255,0.5)" numberOfLines={1} style={{ marginTop: 2 }}>
+                            共 {detail.episodes.length} 集
                         </T>
                     </View>
                     <Pressable onPress={onClose} style={styles.epSheetClose} accessibilityLabel="关闭选集">
-                        <Icon name="close" size={17} color="#FFFFFF" />
+                        <Icon name="close" size={15} color="#FFFFFF" />
                     </Pressable>
                 </View>
-                <ScrollView showsVerticalScrollIndicator={false}>
-                    <View style={styles.epSheetGrid}>
+                <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 2 }}>
+                    <View style={[styles.epSheetGrid, { gap }]}>
                         {detail.episodes.map((e, i) => {
                             const active = i === epIndex;
                             return (
@@ -1077,19 +1352,157 @@ function EpisodeSheet({
                                     onPress={() => onSelect(i)}
                                     style={[
                                         styles.epSheetChip,
-                                        active
-                                            ? { backgroundColor: '#FFFFFF', borderColor: '#FFFFFF' }
-                                            : { backgroundColor: 'rgba(255,255,255,0.08)', borderColor: 'rgba(255,255,255,0.12)' },
+                                        {
+                                            width: colW,
+                                            backgroundColor: active ? p.accent : 'rgba(255,255,255,0.08)',
+                                            borderColor: active ? p.accent : 'rgba(255,255,255,0.12)',
+                                        },
                                     ]}
                                 >
-                                    <T size={11.5} weight="700" color={active ? '#111318' : 'rgba(255,255,255,0.84)'} numberOfLines={1}>
-                                        {e.name}
+                                    <T
+                                        size={11}
+                                        weight={active ? '800' : '600'}
+                                        color={active ? p.accentInk : 'rgba(255,255,255,0.84)'}
+                                        numberOfLines={1}
+                                    >
+                                        {e.name || `第 ${i + 1} 集`}
                                     </T>
                                 </Pressable>
                             );
                         })}
                     </View>
                 </ScrollView>
+            </View>
+        </View>
+    );
+}
+
+function CastSheet({
+    devices,
+    searching,
+    state,
+    busy,
+    title,
+    onPick,
+    onClose,
+    onRefresh,
+    onStop,
+}: {
+    devices: VideoCastDevice[];
+    searching: boolean;
+    state: VideoCastState | null;
+    busy: boolean;
+    title: string;
+    onPick: (d: VideoCastDevice) => void;
+    onClose: () => void;
+    onRefresh: () => void;
+    onStop: () => void;
+}) {
+    const { width: winWidth } = useWindowDimensions();
+    const p = usePalette();
+    const cardW = Math.min(430, Math.max(280, Math.round(winWidth * 0.56)));
+    const casting = state?.phase === 'casting';
+    return (
+        <View style={styles.castMask}>
+            <Pressable onPress={onClose} style={StyleSheet.absoluteFill} />
+            <View style={[styles.castCard, { width: cardW }]}>
+                <View style={styles.castHead}>
+                    <View style={styles.castHeadIcon}>
+                        <Icon name="cast" size={18} color="#7CF2C4" strokeWidth={2} />
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 10 }}>
+                        <T size={15} weight="800" color="#FFFFFF">投屏到电视</T>
+                        <T size={10.5} color="rgba(255,255,255,0.55)" numberOfLines={1} style={{ marginTop: 2 }}>
+                            {title}
+                        </T>
+                    </View>
+                    <Pressable onPress={onClose} style={styles.castClose} accessibilityLabel="关闭投屏面板">
+                        <Icon name="close" size={16} color="#FFFFFF" />
+                    </Pressable>
+                </View>
+
+                {casting ? (
+                    <View style={styles.castNow}>
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                            <T size={11} color="rgba(255,255,255,0.55)">正在投屏到</T>
+                            <T size={14} weight="800" color="#FFFFFF" numberOfLines={1} style={{ marginTop: 2 }}>
+                                {state?.name || '电视'}
+                            </T>
+                        </View>
+                        <Pressable
+                            onPress={onStop}
+                            style={[styles.castActionBtn, { backgroundColor: p.accent }]}
+                            accessibilityLabel="停止投屏"
+                        >
+                            <T size={11.5} weight="800" color={p.accentInk}>停止投屏</T>
+                        </Pressable>
+                    </View>
+                ) : (
+                    <>
+                        <View style={styles.castListHead}>
+                            <T size={11.5} weight={700} color="rgba(255,255,255,0.7)" style={{ flex: 1 }}>
+                                同一 Wi-Fi 下的电视
+                            </T>
+                            <Pressable onPress={onRefresh} hitSlop={8} style={styles.castRefresh}>
+                                <Icon name="refresh" size={12} color="#7CF2C4" strokeWidth={2} />
+                                <T size={11} weight={700} color="#7CF2C4">重新搜索</T>
+                            </Pressable>
+                        </View>
+                        <ScrollView style={{ maxHeight: 240 }} showsVerticalScrollIndicator={false}>
+                            {devices.length === 0 ? (
+                                <View style={styles.castEmpty}>
+                                    {searching ? (
+                                        <ActivityIndicator color="#7CF2C4" />
+                                    ) : (
+                                        <Icon name="tv" size={26} color="rgba(255,255,255,0.35)" />
+                                    )}
+                                    <T size={12} color="rgba(255,255,255,0.62)" style={{ marginTop: 10, textAlign: 'center', lineHeight: 18 }}>
+                                        {searching
+                                            ? '正在搜索同一局域网内的电视…'
+                                            : '没有找到可投屏的电视\n确认电视已开机，并与手机连接同一 Wi-Fi'}
+                                    </T>
+                                </View>
+                            ) : (
+                                devices.map(d => (
+                                    <View key={d.udn} style={styles.castDeviceRow}>
+                                        <View style={styles.castDeviceIcon}>
+                                            <Icon name="tv" size={18} color="#FFFFFF" strokeWidth={1.9} />
+                                        </View>
+                                        <View style={{ flex: 1, marginLeft: 10, marginRight: 8, minWidth: 0 }}>
+                                            <T size={13} weight={700} color="#FFFFFF" numberOfLines={1}>
+                                                {d.name || d.model || '电视'}
+                                            </T>
+                                            <T size={10.5} color="rgba(255,255,255,0.48)" numberOfLines={1} style={{ marginTop: 2 }}>
+                                                {[d.manufacturer, d.model].filter(Boolean).join(' · ') || 'DLNA 电视'}
+                                            </T>
+                                        </View>
+                                        <Pressable
+                                            disabled={busy}
+                                            onPress={() => onPick(d)}
+                                            style={[styles.castPickBtn, busy && { opacity: 0.5 }]}
+                                            accessibilityLabel={`投屏到 ${d.name}`}
+                                        >
+                                            {busy ? (
+                                                <ActivityIndicator size="small" color="#111318" />
+                                            ) : (
+                                                <T size={11.5} weight="800" color="#111318">投屏</T>
+                                            )}
+                                        </Pressable>
+                                    </View>
+                                ))
+                            )}
+                        </ScrollView>
+                        {searching && devices.length > 0 ? (
+                            <View style={styles.castSearchingMore}>
+                                <ActivityIndicator size="small" color="rgba(255,255,255,0.5)" />
+                                <T size={10.5} color="rgba(255,255,255,0.45)">继续搜索更多设备…</T>
+                            </View>
+                        ) : null}
+                        <T size={10} color="rgba(255,255,255,0.4)" style={{ marginTop: 12, lineHeight: 15 }}>
+                            仅投当前播放的剧集，由电视自行拉流；电视需支持对应视频格式（如 m3u8 / mp4），B 站与本地视频暂不支持投屏。
+                        </T>
+                    </>
+                )}
             </View>
         </View>
     );
@@ -1282,25 +1695,83 @@ const styles = StyleSheet.create({
         backgroundColor: 'rgba(255,255,255,0.08)',
     },
 
+    // 全屏选集：右侧悬浮圆角面板（宽约屏宽 34%，上限 360dp，3 列按钮）
     epSheet: {
-        position: 'absolute', left: 0, right: 0, bottom: 0,
-        maxHeight: '68%',
-        borderTopLeftRadius: 24, borderTopRightRadius: 24,
-        backgroundColor: '#14161C',
-        paddingHorizontal: 18, paddingTop: 14,
+        position: 'absolute',
+        borderRadius: 22,
+        backgroundColor: 'rgba(17,19,26,0.92)',
+        borderWidth: 1,
+        borderColor: 'rgba(255,255,255,0.14)',
     },
-    epSheetHead: { flexDirection: 'row', alignItems: 'center', marginBottom: 12 },
+    epSheetHead: { flexDirection: 'row', alignItems: 'center', marginBottom: 10 },
     epSheetClose: {
-        width: 34, height: 34, borderRadius: 17,
+        width: 28, height: 28, borderRadius: 14,
         backgroundColor: 'rgba(255,255,255,0.1)',
         alignItems: 'center', justifyContent: 'center',
     },
-    epSheetGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingBottom: 8 },
+    epSheetGrid: { flexDirection: 'row', flexWrap: 'wrap' },
     epSheetChip: {
-        minWidth: '22%', maxWidth: '31.5%',
-        borderWidth: 1, borderRadius: 11,
-        paddingHorizontal: 10, paddingVertical: 8, alignItems: 'center',
+        height: 36,
+        borderWidth: 1, borderRadius: 10,
+        paddingHorizontal: 4, alignItems: 'center', justifyContent: 'center',
     },
+
+    castMask: {
+        position: 'absolute', top: 0, left: 0, right: 0, bottom: 0,
+        backgroundColor: 'rgba(0,0,0,0.52)',
+        alignItems: 'center', justifyContent: 'center',
+        zIndex: 40, elevation: 90, paddingHorizontal: 14,
+    },
+    castCard: {
+        borderRadius: 22, borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)',
+        backgroundColor: 'rgba(15,17,23,0.96)', padding: 16,
+    },
+    castHead: { flexDirection: 'row', alignItems: 'center' },
+    castHeadIcon: {
+        width: 36, height: 36, borderRadius: 12,
+        backgroundColor: 'rgba(124,242,196,0.14)',
+        alignItems: 'center', justifyContent: 'center',
+    },
+    castClose: {
+        width: 30, height: 30, borderRadius: 15,
+        backgroundColor: 'rgba(255,255,255,0.1)',
+        alignItems: 'center', justifyContent: 'center',
+    },
+    castNow: {
+        flexDirection: 'row', alignItems: 'center', marginTop: 14,
+        padding: 12, borderRadius: 16,
+        backgroundColor: 'rgba(255,255,255,0.06)',
+        borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)',
+    },
+    castActionBtn: { borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8 },
+    castListHead: { flexDirection: 'row', alignItems: 'center', marginTop: 14, marginBottom: 8 },
+    castRefresh: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 4, paddingLeft: 8 },
+    castEmpty: { alignItems: 'center', justifyContent: 'center', paddingVertical: 26, paddingHorizontal: 12 },
+    castDeviceRow: {
+        flexDirection: 'row', alignItems: 'center',
+        paddingVertical: 9, paddingHorizontal: 10, borderRadius: 14,
+        backgroundColor: 'rgba(255,255,255,0.05)',
+        marginBottom: 6, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)',
+    },
+    castDeviceIcon: {
+        width: 34, height: 34, borderRadius: 12,
+        backgroundColor: 'rgba(255,255,255,0.1)',
+        alignItems: 'center', justifyContent: 'center',
+    },
+    castPickBtn: {
+        borderRadius: 999, backgroundColor: '#FFFFFF',
+        paddingHorizontal: 14, paddingVertical: 7, minWidth: 52,
+        alignItems: 'center', justifyContent: 'center',
+    },
+    castSearchingMore: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: 8 },
+    castBannerWrap: { position: 'absolute', zIndex: 25, elevation: 85 },
+    castBanner: {
+        flexDirection: 'row', alignItems: 'center', gap: 7,
+        borderRadius: 999, paddingLeft: 12, paddingRight: 6, paddingVertical: 6,
+        backgroundColor: 'rgba(10,12,18,0.82)',
+        borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)',
+    },
+    castStopBtn: { borderRadius: 999, backgroundColor: '#FFFFFF', paddingHorizontal: 10, paddingVertical: 4 },
 
     noticeWrap: {
         position: 'absolute', left: 0, right: 0, bottom: '22%',
