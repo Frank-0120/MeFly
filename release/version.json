@@ -1,9 +1,7 @@
 {
-  "version": "3.8.2",
+  "version": "3.8.4",
   "changeLog": [
-    "音乐适配超级岛歌词",
-    "追剧新增小窗、后台播放、投屏功能",
-    "看小说体验感增强"
+    "修复了视频加载卡顿的问题"
   ],
-  "download": ["https://github.com/Frank-0120/MeFly/releases/download/v3.8.2/MeFly-3.8.2-arm64-v8a.apk"]
+  "download": ["https://github.com/Frank-0120/MeFly/releases/download/v3.8.4/MeFly-3.8.4-arm64-v8a.apk"]
 }
