@@ -1,9 +1,27 @@
 import { useVideoPlayer } from 'expo-video';
-import React, { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import React, {
+    createContext,
+    useContext,
+    useEffect,
+    useRef,
+    useState,
+    type ReactNode,
+} from 'react';
 import { AppState } from 'react-native';
 
-import { getSetting, listDramaProgress, saveDramaProgress, setSetting, useDbVersion } from './db';
-import { fetchDramaPlay, normalizeDramaQuality, type DramaDetail, type PlayInfo } from './drama';
+import {
+    getSetting,
+    listDramaProgress,
+    saveDramaProgress,
+    setSetting,
+    useDbVersion,
+} from './db';
+import {
+    fetchDramaPlay,
+    normalizeDramaQuality,
+    type DramaDetail,
+    type PlayInfo,
+} from './drama';
 
 import type { DramaSource } from './dramaSources';
 
@@ -32,7 +50,12 @@ type DramaPlaybackApi = {
     current: number;
     duration: number;
     speed: number;
-    open: (detail: DramaDetail, source: DramaSource, epIndex: number, startPos?: number) => void;
+    open: (
+        detail: DramaDetail,
+        source: DramaSource,
+        epIndex: number,
+        startPos?: number,
+    ) => void;
     switchEpisode: (epIndex: number) => void;
     retry: () => void;
     cycleQuality: (pos: number) => void;
@@ -54,7 +77,8 @@ const DramaPlaybackContext = createContext<DramaPlaybackApi | null>(null);
 
 export function useDramaPlayback(): DramaPlaybackApi {
     const ctx = useContext(DramaPlaybackContext);
-    if (!ctx) throw new Error('useDramaPlayback 必须在 DramaPlaybackProvider 内使用');
+    if (!ctx)
+        throw new Error('useDramaPlayback 必须在 DramaPlaybackProvider 内使用');
     return ctx;
 }
 
@@ -69,6 +93,18 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
             player.preservesPitch = true;
         } catch {
             // ignore
+        }
+        // 前向缓冲 45 秒：夜间源抖动或瞬时掉速时用已缓冲的数据顶住，减少一停一停
+        try {
+            player.bufferOptions = {
+                preferredForwardBufferDuration: 45,
+                minBufferForPlayback: 2,
+                maxBufferBytes: 128 * 1024 * 1024,
+                prioritizeTimeOverSizeThreshold: true,
+                waitsToMinimizeStalling: true,
+            };
+        } catch {
+            // 旧原生实现不支持时保持默认缓冲
         }
     });
 
@@ -141,7 +177,14 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
     const persistFor = (s: DramaPlaybackSession | null, forcedPos?: number) => {
         if (!s) return;
         const pos = Math.max(0, Math.floor(forcedPos ?? posRef.current));
-        const dur = Math.max(0, Math.floor(durRef.current || s.detail.episodes[s.epIndex]?.durationSec || 0));
+        const dur = Math.max(
+            0,
+            Math.floor(
+                durRef.current ||
+                    s.detail.episodes[s.epIndex]?.durationSec ||
+                    0,
+            ),
+        );
         saveDramaProgress({
             bvid: s.detail.work.key,
             title: s.detail.title,
@@ -158,20 +201,33 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
         detail: DramaDetail,
         source: DramaSource,
         epIndex: number,
-        opts?: { startPos?: number; qualityOverride?: string; keepSpeed?: boolean },
+        opts?: {
+            startPos?: number;
+            qualityOverride?: string;
+            keepSpeed?: boolean;
+        },
     ) => {
         clearReleaseTimer();
         clearNextTimer();
-        const safeEp = Math.min(Math.max(0, epIndex), Math.max(0, detail.episodes.length - 1));
+        const safeEp = Math.min(
+            Math.max(0, epIndex),
+            Math.max(0, detail.episodes.length - 1),
+        );
         const old = sessionRef.current;
         if (old) persistFor(old);
 
         const seq = ++seqRef.current;
         const qualityPref =
-            opts?.qualityOverride ?? normalizeDramaQuality(getSetting('drama_default_quality', 'auto'));
+            opts?.qualityOverride ??
+            normalizeDramaQuality(getSetting('drama_default_quality', 'auto'));
         const prog = listDramaProgress().find(x => x.bvid === detail.work.key);
         const sameEp = !!prog && prog.current_episode === safeEp + 1;
-        const saved = opts?.startPos !== undefined ? opts.startPos : sameEp && prog ? prog.position_sec : 0;
+        const saved =
+            opts?.startPos !== undefined
+                ? opts.startPos
+                : sameEp && prog
+                ? prog.position_sec
+                : 0;
 
         resumeRef.current = saved;
         posRef.current = saved;
@@ -221,13 +277,20 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
                 try {
                     vp.replace({ uri: res.url, headers: res.headers });
                 } catch (e) {
-                    patchSession({ loading: false, error: e instanceof Error ? e.message : '播放器加载失败' });
+                    patchSession({
+                        loading: false,
+                        error:
+                            e instanceof Error ? e.message : '播放器加载失败',
+                    });
                     setStatus('error');
                 }
             })
             .catch(e => {
                 if (seq !== seqRef.current) return;
-                patchSession({ loading: false, error: e instanceof Error ? e.message : '没有拿到播放地址' });
+                patchSession({
+                    loading: false,
+                    error: e instanceof Error ? e.message : '没有拿到播放地址',
+                });
                 setStatus('error');
             });
     };
@@ -265,17 +328,35 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
     const switchEpisode = (index: number) => {
         const cur = sessionRef.current;
         if (!cur) return;
-        const safe = Math.min(Math.max(0, index), Math.max(0, cur.detail.episodes.length - 1));
+        const safe = Math.min(
+            Math.max(0, index),
+            Math.max(0, cur.detail.episodes.length - 1),
+        );
         if (safe === cur.epIndex) return;
-        startSession(cur.detail, cur.source, safe, { qualityOverride: cur.qualityPref });
+        startSession(cur.detail, cur.source, safe, {
+            qualityOverride: cur.qualityPref,
+        });
     };
     switchEpisodeRef.current = switchEpisode;
 
-    const openSession = (detail: DramaDetail, source: DramaSource, epIndex: number, startPos?: number) => {
+    const openSession = (
+        detail: DramaDetail,
+        source: DramaSource,
+        epIndex: number,
+        startPos?: number,
+    ) => {
         clearReleaseTimer();
         const cur = sessionRef.current;
-        const safeEp = Math.min(Math.max(0, epIndex), Math.max(0, detail.episodes.length - 1));
-        if (cur && cur.detail.work.key === detail.work.key && cur.source.id === source.id && cur.epIndex === safeEp) {
+        const safeEp = Math.min(
+            Math.max(0, epIndex),
+            Math.max(0, detail.episodes.length - 1),
+        );
+        if (
+            cur &&
+            cur.detail.work.key === detail.work.key &&
+            cur.source.id === source.id &&
+            cur.epIndex === safeEp
+        ) {
             if (cur.detail !== detail || cur.source !== source) {
                 patchSession({ detail, source });
             }
@@ -298,7 +379,8 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
                     if (!seekedRef.current) {
                         seekedRef.current = true;
                         const start =
-                            resumeRef.current > 1 && (d <= 0 || resumeRef.current < d - 5)
+                            resumeRef.current > 1 &&
+                            (d <= 0 || resumeRef.current < d - 5)
                                 ? resumeRef.current
                                 : 0;
                         if (start > 1) {
@@ -346,7 +428,11 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
                 endedRef.current = true;
                 setEnded(true);
                 setPlaying(false);
-                const d = Number(vp.duration) || durRef.current || s.detail.episodes[s.epIndex]?.durationSec || 0;
+                const d =
+                    Number(vp.duration) ||
+                    durRef.current ||
+                    s.detail.episodes[s.epIndex]?.durationSec ||
+                    0;
                 durRef.current = d;
                 posRef.current = d;
                 setCurrent(d);
@@ -366,13 +452,13 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
         return () => {
             subs.forEach(s => s.remove());
         };
-         
     }, [vp]);
 
     // 进度落盘：每 5 秒 / 切后台
     useEffect(() => {
         const timer = setInterval(() => {
-            if (sessionRef.current && posRef.current > 0) persistFor(sessionRef.current);
+            if (sessionRef.current && posRef.current > 0)
+                persistFor(sessionRef.current);
         }, 5000);
         const appSub = AppState.addEventListener('change', state => {
             if (state !== 'active') persistFor(sessionRef.current);
@@ -389,7 +475,6 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
                 // ignore
             }
         };
-         
     }, []);
 
     const togglePlay = () => {
@@ -462,7 +547,11 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
     const cycleQuality = (pos: number) => {
         const cur = sessionRef.current;
         if (!cur || cur.source.kind !== 'bili') return;
-        const next = QUALITY_ORDER[(QUALITY_ORDER.indexOf(cur.qualityPref) + 1) % QUALITY_ORDER.length]!;
+        const next =
+            QUALITY_ORDER[
+                (QUALITY_ORDER.indexOf(cur.qualityPref) + 1) %
+                    QUALITY_ORDER.length
+            ]!;
         setSetting('drama_default_quality', next);
         startSession(cur.detail, cur.source, cur.epIndex, {
             startPos: pos,
@@ -514,5 +603,9 @@ export function DramaPlaybackProvider({ children }: { children: ReactNode }) {
         backgroundPlay,
     };
 
-    return <DramaPlaybackContext.Provider value={api}>{children}</DramaPlaybackContext.Provider>;
+    return (
+        <DramaPlaybackContext.Provider value={api}>
+            {children}
+        </DramaPlaybackContext.Provider>
+    );
 }

@@ -31,13 +31,20 @@ import {
     DRAMA_CATEGORIES,
     fetchDramaDetail,
     fetchDramaList,
-    searchDramaWorks,
+    findDramaAlternatives,
+    searchDramaMulti,
     splitWorkKey,
+    testDramaSourceSpeedStable,
+    testDramaWorkSpeed,
     type DramaCategory,
     type DramaDetail,
     type DramaEpisode,
+    type DramaPageResult,
+    type DramaSearchCandidate,
+    type DramaSearchGroup,
     type DramaWork,
 } from '../drama';
+import { getCachedDrama, setCachedDrama } from '../dramaCache';
 import { DramaInlinePlayer } from '../DramaInlinePlayer';
 import { useDramaPlayback } from '../DramaPlayback';
 import {
@@ -46,6 +53,10 @@ import {
     setActiveDramaSourceId,
     type DramaSource,
 } from '../dramaSources';
+import {
+    DramaSourceSheet,
+    type DramaSourceSheetEntry,
+} from '../DramaSourceSheet';
 import { useTrn } from '../i18n';
 import { Icon } from '../icons';
 import { SkeletonGrid } from '../Skeleton';
@@ -80,8 +91,19 @@ function DramaCover({
     if (!uri || failed) {
         return (
             <LinearGradient
-                colors={p.mode === 'dark' ? ['#242A3A', '#3A3150'] : ['#E8EEF8', '#EEE5F9']}
-                style={[{ borderRadius: radius, alignItems: 'center', justifyContent: 'center' }, style]}
+                colors={
+                    p.mode === 'dark'
+                        ? ['#242A3A', '#3A3150']
+                        : ['#E8EEF8', '#EEE5F9']
+                }
+                style={[
+                    {
+                        borderRadius: radius,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                    },
+                    style,
+                ]}
             >
                 <Icon name="tv" size={24} color={p.muted} />
             </LinearGradient>
@@ -90,7 +112,10 @@ function DramaCover({
     return (
         <Image
             source={{ uri, headers: coverHeaders(uri) }}
-            style={[{ borderRadius: radius, backgroundColor: p.surface2 }, style]}
+            style={[
+                { borderRadius: radius, backgroundColor: p.surface2 },
+                style,
+            ]}
             resizeMode="cover"
             onError={() => setFailed(true)}
         />
@@ -98,7 +123,9 @@ function DramaCover({
 }
 
 function favoriteTitleKey(title: string): string {
-    return (title || '').toLowerCase().replace(/[\s·:：\-—_/\\()（）【】\[\]!！?？,，.。'"]/g, '');
+    return (title || '')
+        .toLowerCase()
+        .replace(/[\s·:：\-—_/\\()（）【】\[\]!！?？,，.。'"]/g, '');
 }
 
 type FavoriteIdentity = {
@@ -113,26 +140,44 @@ type FavoriteIdentity = {
 /** 判断两条收藏是否同一部作品：同 key 直接算；跨源同作品要求标题一致且年份 / 作者不冲突、同源不同 id 不合并 */
 function isSameFavoriteWork(a: FavoriteIdentity, b: FavoriteIdentity): boolean {
     if (a.work_key && b.work_key && a.work_key === b.work_key) return true;
-    if (!favoriteTitleKey(a.title) || favoriteTitleKey(a.title) !== favoriteTitleKey(b.title)) return false;
+    if (
+        !favoriteTitleKey(a.title) ||
+        favoriteTitleKey(a.title) !== favoriteTitleKey(b.title)
+    )
+        return false;
     const aYear = (a.year || '').trim();
     const bYear = (b.year || '').trim();
     if (aYear && bYear && aYear !== bYear) return false;
     const aAuthor = (a.author || '').trim().toLowerCase();
     const bAuthor = (b.author || '').trim().toLowerCase();
     if (aAuthor && bAuthor && aAuthor !== bAuthor) return false;
-    if (a.source_id && a.source_id === b.source_id && a.work_id && b.work_id && a.work_id !== b.work_id) {
+    if (
+        a.source_id &&
+        a.source_id === b.source_id &&
+        a.work_id &&
+        b.work_id &&
+        a.work_id !== b.work_id
+    ) {
         return false;
     }
     return true;
 }
 
-function mergeDramaFavorites(list: DramaFavorite[], activeSourceId: string): DramaFavorite[] {
+function mergeDramaFavorites(
+    list: DramaFavorite[],
+    activeSourceId: string,
+): DramaFavorite[] {
     const merged: DramaFavorite[] = [];
     for (const f of list) {
-        const idx = merged.findIndex(existing => isSameFavoriteWork(existing, f));
+        const idx = merged.findIndex(existing =>
+            isSameFavoriteWork(existing, f),
+        );
         if (idx < 0) {
             merged.push(f);
-        } else if (f.source_id === activeSourceId && merged[idx]!.source_id !== activeSourceId) {
+        } else if (
+            f.source_id === activeSourceId &&
+            merged[idx]!.source_id !== activeSourceId
+        ) {
             merged[idx] = f;
         }
     }
@@ -179,6 +224,37 @@ function relTime(ts: number): string {
     return `${date.getMonth() + 1} 月 ${date.getDate()} 日看的`;
 }
 
+type SourceSpeedState = {
+    state: 'testing' | 'ok' | 'error' | 'skip';
+    ms?: number;
+    error?: string;
+};
+
+function sourceStorageKey(source: DramaSource): string {
+    return `${source.id}|${source.kind}|${source.api ?? ''}`;
+}
+
+function listCacheKey(
+    source: DramaSource,
+    cat: DramaCategory,
+    page: number,
+): string {
+    return `list:${sourceStorageKey(source)}:${cat}:${page}`;
+}
+
+function detailCacheKey(workKey: string): string {
+    return `detail:${workKey}`;
+}
+
+function searchCacheKey(sources: DramaSource[], query: string): string {
+    const sig = sources.map(s => `${s.id}@${s.api ?? s.kind}`).join(',');
+    return `search:${sig}:${query.trim().toLowerCase()}`;
+}
+
+/** 首页源测速结果缓存 5 分钟：避免反复打开弹窗看到不同排名，手动重测才刷新 */
+const SOURCE_SPEED_TTL = 5 * 60 * 1000;
+const sourceSpeedCache = new Map<string, { ms: number; at: number }>();
+
 export function DramaScreen({
     onOpenSettings,
     onOpenDownloads,
@@ -190,7 +266,11 @@ export function DramaScreen({
 }: {
     onOpenSettings?: () => void;
     onOpenDownloads?: () => void;
-    onStartPlay?: (detail: DramaDetail, epIndex: number, source: DramaSource) => void;
+    onStartPlay?: (
+        detail: DramaDetail,
+        epIndex: number,
+        source: DramaSource,
+    ) => void;
     playerActive?: boolean;
     resumeRequest?: DramaProgress | null;
     onResumeConsumed?: () => void;
@@ -198,15 +278,22 @@ export function DramaScreen({
 }) {
     const p = usePalette();
     const dbVer = useDbVersion();
-    const { width: winWidth, height: winHeight } = useWindowDimensions();
+    const { width: winWidth } = useWindowDimensions();
     const { trn } = useTrn();
     const cellW = Math.floor((winWidth - 36 - 20) / 3);
     const carouselH = Math.round(winWidth * 0.58);
 
-    const [sources, setSources] = useState<DramaSource[]>(() => loadDramaSources());
-    const [activeSourceId, setActiveSourceId] = useState<string>(() => getActiveDramaSourceId());
-    const activeSource = sources.find(s => s.id === activeSourceId) ?? sources[0];
-    const sourceKey = activeSource ? `${activeSource.id}|${activeSource.kind}|${activeSource.api ?? ''}` : '';
+    const [sources, setSources] = useState<DramaSource[]>(() =>
+        loadDramaSources(),
+    );
+    const [activeSourceId, setActiveSourceId] = useState<string>(() =>
+        getActiveDramaSourceId(),
+    );
+    const activeSource =
+        sources.find(s => s.id === activeSourceId) ?? sources[0];
+    const sourceKey = activeSource
+        ? `${activeSource.id}|${activeSource.kind}|${activeSource.api ?? ''}`
+        : '';
 
     const [pluginOpen, setPluginOpen] = useState(false);
     const [cat, setCat] = useState<DramaCategory>('anime');
@@ -226,9 +313,16 @@ export function DramaScreen({
     const [query, setQuery] = useState('');
     const [searchMode, setSearchMode] = useState(false);
     const [searchTerm, setSearchTerm] = useState('');
-    const [searchResults, setSearchResults] = useState<DramaWork[]>([]);
+    const [searchGroups, setSearchGroups] = useState<DramaSearchGroup[]>([]);
+    const [searchBili, setSearchBili] = useState<DramaWork[]>([]);
+    const [searchFailedSources, setSearchFailedSources] = useState(0);
     const [searching, setSearching] = useState(false);
     const [searchError, setSearchError] = useState<string | null>(null);
+
+    const [pluginSpeeds, setPluginSpeeds] = useState<
+        Record<string, SourceSpeedState>
+    >({});
+    const pluginTestSeq = useRef(0);
 
     const [detailWork, setDetailWork] = useState<DramaWork | null>(null);
     const [detail, setDetail] = useState<DramaDetail | null>(null);
@@ -263,7 +357,9 @@ export function DramaScreen({
         setSearchMode(false);
         setQuery('');
         setSearchTerm('');
-        setSearchResults([]);
+        setSearchGroups([]);
+        setSearchBili([]);
+        setSearchFailedSources(0);
         setSearchError(null);
         setSearching(false);
     };
@@ -284,36 +380,9 @@ export function DramaScreen({
         } else if (!same) {
             setReloadTick(t => t + 1);
         }
-         
     }, [dbVer]);
 
-    // 搜索框占位：每次进入 / 切源 / 刷新时随机取当前实时热作标题
-    useEffect(() => {
-        if (!activeSource) {
-            setHotHint('');
-            return;
-        }
-        let alive = true;
-        fetchDramaList(activeSource, 'hot', 1)
-            .then(res => {
-                if (!alive) return;
-                const titles = res.works.map(w => w.title.trim()).filter(Boolean);
-                if (titles.length > 0) {
-                    setHotHint(titles[Math.floor(Math.random() * titles.length)]!);
-                } else {
-                    setHotHint('');
-                }
-            })
-            .catch(() => {
-                // 热词失败不阻塞搜索，退回通用占位
-            });
-        return () => {
-            alive = false;
-        };
-    }, [sourceKey, reloadTick]);
-
-    // 加载当前分类第一页：只在首次进入 / 切分类 / 切源 / 下拉刷新时重新拉取，
-    // 切 Tab、进入或退出搜索都不清空已加载内容、不强制重拉。
+    // 加载当前分类第一页：有缓存先显示缓存，后台静默刷新；无缓存时最多等 10 秒，失败直接给出重试 / 换源入口
     useEffect(() => {
         if (searchModeRef.current) return;
         loadingMoreRef.current = false;
@@ -336,56 +405,92 @@ export function DramaScreen({
             setError('还没有可用的追剧源，去「追剧插件」添加一个');
             return;
         }
+        const source = activeSource;
         const seq = ++listSeq.current;
         let cancelled = false;
-        setLoading(true);
-        setError(null);
-        setItems([]);
-        setHasMore(false);
-        setPage(1);
-        setCarouselIndex(0);
-        carouselRef.current?.scrollTo?.({ x: 0, animated: false });
-        const runInitialLoad = async () => {
-            let lastError: unknown = null;
-            // 首次加载失败或返回 0 条：保持加载态，每 2 秒自动重试，最多再试 5 次
-            for (let attempt = 0; attempt <= 5; attempt += 1) {
-                if (cancelled || seq !== listSeq.current) return;
-                try {
-                    const res = await fetchDramaList(activeSource, cat, 1);
-                    if (cancelled || seq !== listSeq.current) return;
-                    if (res.works.length > 0) {
-                        setItems(res.works);
-                        setPage(1);
-                        setHasMore(cat === 'hot' ? false : res.hasMore);
-                        setError(null);
-                        return;
-                    }
-                    lastError = null;
-                } catch (e) {
-                    lastError = e;
-                }
-                if (attempt < 5) {
-                    await new Promise<void>(resolve => setTimeout(resolve, 2000));
-                }
-            }
-            if (cancelled || seq !== listSeq.current) return;
+        const cacheKey = listCacheKey(source, cat, 1);
+        const cached = getCachedDrama<DramaPageResult>(cacheKey);
+        const hasCached =
+            !!cached &&
+            Array.isArray(cached.value?.works) &&
+            cached.value.works.length > 0;
+        if (hasCached && cached) {
+            setItems(cached.value.works);
+            setPage(1);
+            setHasMore(cat === 'hot' ? false : Boolean(cached.value.hasMore));
+            setLoading(false);
+            setError(null);
+        } else {
             setItems([]);
             setHasMore(false);
-            setError(lastError instanceof Error ? lastError.message : '加载失败');
-        };
-        void runInitialLoad().finally(() => {
-            if (!cancelled && seq === listSeq.current) {
-                setLoading(false);
-                setRefreshing(false);
+            setPage(1);
+            setError(null);
+            setLoading(true);
+        }
+        setCarouselIndex(0);
+        carouselRef.current?.scrollTo?.({ x: 0, animated: false });
+
+        const runLoad = async () => {
+            try {
+                const res = await fetchDramaList(source, cat, 1);
+                if (cancelled || seq !== listSeq.current) return;
+                if (res.works.length > 0) {
+                    setItems(res.works);
+                    setPage(1);
+                    setHasMore(cat === 'hot' ? false : res.hasMore);
+                    setError(null);
+                    setCachedDrama(cacheKey, res);
+                    const titles = res.works
+                        .map(w => w.title.trim())
+                        .filter(Boolean);
+                    if (titles.length > 0) {
+                        setHotHint(
+                            titles[Math.floor(Math.random() * titles.length)]!,
+                        );
+                    }
+                    // 提前预热第二页，滑到底部时直接命中缓存
+                    if (cat !== 'hot' && res.hasMore) {
+                        const nextKey = listCacheKey(source, cat, 2);
+                        void fetchDramaList(source, cat, 2)
+                            .then(res2 => {
+                                if (
+                                    !cancelled &&
+                                    seq === listSeq.current &&
+                                    res2.works.length > 0
+                                ) {
+                                    setCachedDrama(nextKey, res2);
+                                }
+                            })
+                            .catch(() => {
+                                // 预加载失败不影响首屏
+                            });
+                    }
+                } else if (!hasCached) {
+                    setItems([]);
+                    setHasMore(false);
+                    setError('这个源暂时没有内容');
+                }
+            } catch (e) {
+                if (cancelled || seq !== listSeq.current) return;
+                if (!hasCached) {
+                    setItems([]);
+                    setHasMore(false);
+                    setError(e instanceof Error ? e.message : '加载失败');
+                }
+            } finally {
+                if (!cancelled && seq === listSeq.current) {
+                    setLoading(false);
+                    setRefreshing(false);
+                }
             }
-        });
+        };
+        void runLoad();
         return () => {
             cancelled = true;
         };
-         
     }, [sourceKey, cat, reloadTick]);
 
-    // 打开详情
+    // 打开详情：缓存优先秒开，再后台刷新最新详情
     useEffect(() => {
         if (!detailWork) {
             detailSeq.current += 1;
@@ -402,24 +507,43 @@ export function DramaScreen({
             return;
         }
         const seq = ++detailSeq.current;
-        setDetail(null);
-        setDetailError(null);
-        setDetailLoading(true);
+        const cacheKey = detailCacheKey(detailWork.key);
+        const cached = getCachedDrama<DramaDetail>(cacheKey);
+        const hasCached =
+            !!cached && cached.value?.work?.key === detailWork.key;
+        if (hasCached && cached) {
+            setDetail(cached.value);
+            setDetailError(null);
+            setDetailLoading(false);
+        } else {
+            setDetail(null);
+            setDetailError(null);
+            setDetailLoading(true);
+        }
         fetchDramaDetail(source, detailWork)
             .then(d => {
                 if (seq !== detailSeq.current) return;
                 setDetail(d);
+                setDetailError(null);
+                setCachedDrama(cacheKey, d);
             })
             .catch(e => {
                 if (seq !== detailSeq.current) return;
-                setDetailError(e instanceof Error ? e.message : '详情加载失败');
+                if (!hasCached) {
+                    setDetailError(
+                        e instanceof Error ? e.message : '详情加载失败',
+                    );
+                }
             })
             .finally(() => {
                 if (seq === detailSeq.current) setDetailLoading(false);
             });
     }, [detailWork, detailTick, sources]);
 
-    const carousel = !searchMode && (cat === 'anime' || cat === 'movie') ? items.slice(0, 7) : [];
+    const carousel =
+        !searchMode && (cat === 'anime' || cat === 'movie')
+            ? items.slice(0, 7)
+            : [];
 
     // 轮播自动切换：每 4 秒切到下一条；手动滑动后重新计时
     useEffect(() => {
@@ -427,10 +551,12 @@ export function DramaScreen({
         const timer = setTimeout(() => {
             const next = (carouselIndex + 1) % carousel.length;
             setCarouselIndex(next);
-            carouselRef.current?.scrollTo?.({ x: next * winWidth, animated: true });
+            carouselRef.current?.scrollTo?.({
+                x: next * winWidth,
+                animated: true,
+            });
         }, 4000);
         return () => clearTimeout(timer);
-         
     }, [carouselIndex, carousel.length, winWidth, cat, searchMode]);
 
     useEffect(() => {
@@ -442,8 +568,10 @@ export function DramaScreen({
 
     useEffect(() => {
         if (searchMode) return;
-        carouselRef.current?.scrollTo?.({ x: carouselIndex * winWidth, animated: false });
-         
+        carouselRef.current?.scrollTo?.({
+            x: carouselIndex * winWidth,
+            animated: false,
+        });
     }, [winWidth]);
 
     const switchSource = (id: string) => {
@@ -458,6 +586,97 @@ export function DramaScreen({
         setCarouselIndex(0);
         setReloadTick(t => t + 1);
         scrollRef.current?.scrollTo?.({ y: 0, animated: false });
+    };
+
+    // 同一个源同时最多测 2 个，每个 CMS 源连测 2 次取平均；结果按 5 分钟缓存，手动重测时与上次结果加权平滑
+    const runPluginSpeedTest = async (targets: DramaSource[], seq: number) => {
+        let cursor = 0;
+        const worker = async () => {
+            while (cursor < targets.length) {
+                const s = targets[cursor];
+                cursor += 1;
+                if (!s) continue;
+                const res = await testDramaSourceSpeedStable(s, {
+                    samples: 2,
+                    timeoutMs: 4000,
+                });
+                if (seq !== pluginTestSeq.current) return;
+                if (res.ok) {
+                    const key = sourceStorageKey(s);
+                    const prev = sourceSpeedCache.get(key);
+                    const ms = prev
+                        ? Math.round(prev.ms * 0.6 + res.ms * 0.4)
+                        : res.ms;
+                    sourceSpeedCache.set(key, { ms, at: Date.now() });
+                    setPluginSpeeds(state => ({
+                        ...state,
+                        [s.id]: { state: 'ok', ms },
+                    }));
+                } else {
+                    setPluginSpeeds(state => ({
+                        ...state,
+                        [s.id]: { state: 'error', error: res.error },
+                    }));
+                }
+            }
+        };
+        await Promise.all([worker(), worker()]);
+    };
+
+    const openPluginSheet = (force: boolean) => {
+        setPluginOpen(true);
+        const seq = ++pluginTestSeq.current;
+        const init: Record<string, SourceSpeedState> = {};
+        const toTest: DramaSource[] = [];
+        const now = Date.now();
+        for (const s of sources) {
+            if (s.kind === 'bili') {
+                init[s.id] = { state: 'skip' };
+                continue;
+            }
+            const cached = sourceSpeedCache.get(sourceStorageKey(s));
+            if (!force && cached && now - cached.at < SOURCE_SPEED_TTL) {
+                init[s.id] = { state: 'ok', ms: cached.ms };
+            } else {
+                init[s.id] = { state: 'testing' };
+                toTest.push(s);
+            }
+        }
+        setPluginSpeeds(init);
+        if (toTest.length > 0) void runPluginSpeedTest(toTest, seq);
+    };
+    const openPlugin = () => openPluginSheet(false);
+    const retestPlugins = () => openPluginSheet(true);
+
+    const switchDetailToSource = (
+        nextWork: DramaWork,
+        epIndex: number,
+        positionSec: number,
+    ) => {
+        const nextSource = sources.find(s => s.id === nextWork.sourceId);
+        if (!nextSource) return;
+        const prevDetail = detail;
+        const safeEp = Math.max(
+            0,
+            Math.min(
+                epIndex,
+                Math.max(0, (prevDetail?.episodes.length ?? 1) - 1),
+            ),
+        );
+        const ep = prevDetail?.episodes[safeEp];
+        // 把当前集和播放位置写到新源的作品键上，切源后自动从同一集同一位置继续
+        saveDramaProgress({
+            bvid: nextWork.key,
+            title: prevDetail?.title || detailWork?.title || nextWork.title,
+            cover: prevDetail?.cover || detailWork?.cover || nextWork.cover,
+            owner: nextSource.name,
+            total_episodes: Math.max(1, prevDetail?.episodes.length ?? 1),
+            current_episode: safeEp + 1,
+            position_sec: Math.max(0, Math.floor(positionSec)),
+            duration_sec: ep?.durationSec || 0,
+        });
+        setDetailWork(nextWork);
+        setDetailTick(t => t + 1);
     };
 
     const selectCategory = (next: DramaCategory) => {
@@ -477,24 +696,65 @@ export function DramaScreen({
             if (searchMode) clearSearchState();
             return;
         }
-        if (!activeSource) {
+        if (sources.length === 0) {
             Alert.alert('没有可用的追剧源', '请先到「追剧插件」添加一个追剧源');
             return;
         }
         const seq = ++searchSeq.current;
         setSearchMode(true);
         setSearchTerm(q);
-        setSearching(true);
         setSearchError(null);
         scrollRef.current?.scrollTo?.({ y: 0, animated: false });
+
+        type SearchSnapshot = {
+            groups: DramaSearchGroup[];
+            bili: DramaWork[];
+            failedSources: number;
+        };
+        const cacheKey = searchCacheKey(sources, q);
+        const cached = getCachedDrama<SearchSnapshot>(cacheKey);
+        const hasCached =
+            !!cached &&
+            (cached.value.groups.length > 0 || cached.value.bili.length > 0);
+        if (hasCached && cached) {
+            setSearchGroups(cached.value.groups);
+            setSearchBili(cached.value.bili);
+            setSearchFailedSources(cached.value.failedSources);
+            setSearching(false);
+        } else {
+            setSearchGroups([]);
+            setSearchBili([]);
+            setSearchFailedSources(0);
+            setSearching(true);
+        }
         try {
-            const list = await searchDramaWorks(activeSource, q);
+            // 同时查所有 CMS 源（同名同年合并）+ B站（不合并）
+            const res = await searchDramaMulti(sources, q);
             if (seq !== searchSeq.current) return;
-            setSearchResults(list);
+            setSearchGroups(res.groups);
+            setSearchBili(res.bili);
+            setSearchFailedSources(res.failedSources);
+            if (res.groups.length > 0 || res.bili.length > 0) {
+                setCachedDrama(cacheKey, {
+                    groups: res.groups,
+                    bili: res.bili,
+                    failedSources: res.failedSources,
+                });
+            } else if (res.failedSources > 0) {
+                setSearchError('源暂时都没有响应，请重试或换源');
+            } else {
+                setSearchError(null);
+            }
         } catch (e) {
             if (seq !== searchSeq.current) return;
-            setSearchResults([]);
-            setSearchError(e instanceof Error ? e.message : '搜索失败，请稍后重试');
+            if (!hasCached) {
+                setSearchGroups([]);
+                setSearchBili([]);
+                setSearchFailedSources(0);
+                setSearchError(
+                    e instanceof Error ? e.message : '搜索失败，请稍后重试',
+                );
+            }
         } finally {
             if (seq === searchSeq.current) setSearching(false);
         }
@@ -524,21 +784,28 @@ export function DramaScreen({
         setLoadingMore(false);
         setLoadMoreError(null);
         setRefreshing(true);
-        setLoading(false);
         setError(null);
         setCarouselIndex(0);
         try {
             const res = await fetchDramaList(activeSource, cat, 1);
             if (seq !== listSeq.current) return;
-            setItems(res.works);
-            setPage(1);
-            setHasMore(cat === 'hot' ? false : res.hasMore);
+            if (res.works.length > 0) {
+                setItems(res.works);
+                setPage(1);
+                setHasMore(cat === 'hot' ? false : res.hasMore);
+                setCachedDrama(listCacheKey(activeSource, cat, 1), res);
+            } else if (items.length === 0) {
+                setHasMore(false);
+                setError('这个源暂时没有内容');
+            }
             carouselRef.current?.scrollTo?.({ x: 0, animated: false });
         } catch (e) {
             if (seq !== listSeq.current) return;
-            setItems([]);
-            setHasMore(false);
-            setError(e instanceof Error ? e.message : '刷新失败');
+            // 已有内容时刷新失败不清空，避免把正在看的列表刷没
+            if (items.length === 0) {
+                setHasMore(false);
+                setError(e instanceof Error ? e.message : '刷新失败');
+            }
         } finally {
             if (seq === listSeq.current) setRefreshing(false);
         }
@@ -559,18 +826,29 @@ export function DramaScreen({
         }
         if (!force && loadMoreError) return;
         const seq = listSeq.current;
-        loadingMoreRef.current = true;
-        setLoadingMore(true);
-        setLoadMoreError(null);
-        try {
-            const res = await fetchDramaList(activeSource, cat, page + 1);
-            if (seq !== listSeq.current) return;
+        const nextPage = page + 1;
+        const cacheKey = listCacheKey(activeSource, cat, nextPage);
+        const mergePage = (res: DramaPageResult) => {
             setItems(prev => {
                 const seen = new Set(prev.map(w => w.key));
                 return [...prev, ...res.works.filter(w => !seen.has(w.key))];
             });
-            setPage(page + 1);
+            setPage(nextPage);
             setHasMore(res.hasMore);
+        };
+        const cached = getCachedDrama<DramaPageResult>(cacheKey);
+        if (cached && cached.value?.works?.length) {
+            mergePage(cached.value);
+            return;
+        }
+        loadingMoreRef.current = true;
+        setLoadingMore(true);
+        setLoadMoreError(null);
+        try {
+            const res = await fetchDramaList(activeSource, cat, nextPage);
+            if (seq !== listSeq.current) return;
+            setCachedDrama(cacheKey, res);
+            mergePage(res);
         } catch (e) {
             if (seq !== listSeq.current) return;
             setLoadMoreError(e instanceof Error ? e.message : '加载更多失败');
@@ -583,11 +861,18 @@ export function DramaScreen({
     };
 
     const handleScroll = (e: {
-        nativeEvent: { layoutMeasurement: { height: number }; contentOffset: { y: number }; contentSize: { height: number } };
+        nativeEvent: {
+            layoutMeasurement: { height: number };
+            contentOffset: { y: number };
+            contentSize: { height: number };
+        };
     }) => {
         if (searchMode || cat === 'hot' || cat === 'favorites') return;
         const { layoutMeasurement, contentOffset, contentSize } = e.nativeEvent;
-        if (layoutMeasurement.height + contentOffset.y >= contentSize.height - 320) {
+        if (
+            layoutMeasurement.height + contentOffset.y >=
+            contentSize.height - 320
+        ) {
             void loadMore();
         }
     };
@@ -624,19 +909,25 @@ export function DramaScreen({
         if (!resumeRequest) return;
         openFromRecent(resumeRequest);
         onResumeConsumed?.();
-         
     }, [resumeRequest]);
 
-    const playEpisode = (d: DramaDetail, epIndex: number, source: DramaSource, positionSec?: number) => {
+    const playEpisode = (
+        d: DramaDetail,
+        epIndex: number,
+        source: DramaSource,
+        positionSec?: number,
+    ) => {
         const ep = d.episodes[epIndex];
         // 同一集重新进入时保留上次进度（0 会抹掉续播点）；换集则从 0 开始；从小窗全屏传入的进度优先
         const prev = listDramaProgress().find(x => x.bvid === d.work.key);
         const keepPos =
             typeof positionSec === 'number'
                 ? Math.max(0, Math.floor(positionSec))
-                : prev && prev.current_episode === epIndex + 1 && prev.position_sec > 0
-                  ? prev.position_sec
-                  : 0;
+                : prev &&
+                  prev.current_episode === epIndex + 1 &&
+                  prev.position_sec > 0
+                ? prev.position_sec
+                : 0;
         saveDramaProgress({
             bvid: d.work.key,
             title: d.title,
@@ -650,29 +941,53 @@ export function DramaScreen({
         onStartPlay?.(d, epIndex, source);
     };
 
-    const showSearching = searchMode ? searching : loading || (refreshing && items.length === 0);
+    const showSearching = searchMode
+        ? searching
+        : loading || (refreshing && items.length === 0);
     const showError = searchMode ? searchError : error;
     const sourceInvalid = showError === '当前源失效，换源或更新源';
 
-    const renderGrid = (list: DramaWork[]) => (
+    const renderGrid = (
+        list: DramaWork[],
+        metaOf?: (w: DramaWork) => string,
+    ) => (
         <View style={styles.grid}>
             {list.map(w => {
-                const meta = [w.year, w.remarks].filter(Boolean).join(' · ') || w.typeName || w.author || '';
+                const meta = metaOf
+                    ? metaOf(w)
+                    : [w.year, w.remarks].filter(Boolean).join(' · ') ||
+                      w.typeName ||
+                      w.author ||
+                      '';
                 return (
                     <Pressable
                         key={w.key}
                         onPress={() => setDetailWork(w)}
-                        style={({ pressed }) => [styles.videoCell, { width: cellW }, pressed && { opacity: 0.85 }]}
+                        style={({ pressed }) => [
+                            styles.videoCell,
+                            { width: cellW },
+                            pressed && { opacity: 0.85 },
+                        ]}
                     >
                         <View style={styles.posterWrap}>
                             <DramaCover
                                 uri={w.cover}
-                                style={{ width: cellW, height: Math.round(cellW / 0.72) }}
+                                style={{
+                                    width: cellW,
+                                    height: Math.round(cellW / 0.72),
+                                }}
                                 radius={15}
                             />
                             {w.remarks ? (
                                 <View style={styles.durBadge}>
-                                    <T size={9.5} weight="700" color="#FFFFFF" numberOfLines={1}>{w.remarks}</T>
+                                    <T
+                                        size={9.5}
+                                        weight="700"
+                                        color="#FFFFFF"
+                                        numberOfLines={1}
+                                    >
+                                        {w.remarks}
+                                    </T>
                                 </View>
                             ) : w.durationSec > 0 ? (
                                 <View style={styles.durBadge}>
@@ -682,10 +997,20 @@ export function DramaScreen({
                                 </View>
                             ) : null}
                         </View>
-                        <T size={12.5} weight="700" numberOfLines={1} style={{ marginTop: 7 }}>
+                        <T
+                            size={12.5}
+                            weight="700"
+                            numberOfLines={1}
+                            style={{ marginTop: 7 }}
+                        >
                             {w.title}
                         </T>
-                        <T size={10.5} color={p.faint} numberOfLines={1} style={{ marginTop: 2 }}>
+                        <T
+                            size={10.5}
+                            color={p.faint}
+                            numberOfLines={1}
+                            style={{ marginTop: 2 }}
+                        >
                             {meta}
                         </T>
                     </Pressable>
@@ -706,14 +1031,21 @@ export function DramaScreen({
                     showsHorizontalScrollIndicator={false}
                     bounces={false}
                     onMomentumScrollEnd={e => {
-                        const idx = Math.round(e.nativeEvent.contentOffset.x / Math.max(1, winWidth));
-                        if (idx >= 0 && idx < carousel.length) setCarouselIndex(idx);
+                        const idx = Math.round(
+                            e.nativeEvent.contentOffset.x /
+                                Math.max(1, winWidth),
+                        );
+                        if (idx >= 0 && idx < carousel.length)
+                            setCarouselIndex(idx);
                     }}
                 >
                     {carousel.map(w => {
                         const meta = [
                             w.year,
-                            w.remarks || (w.durationSec > 0 ? formatShortDuration(w.durationSec) : ''),
+                            w.remarks ||
+                                (w.durationSec > 0
+                                    ? formatShortDuration(w.durationSec)
+                                    : ''),
                             '实时热门',
                         ]
                             .filter(Boolean)
@@ -724,20 +1056,46 @@ export function DramaScreen({
                                 onPress={() => setDetailWork(w)}
                                 style={{ width: winWidth, height: carouselH }}
                             >
-                                <DramaCover uri={w.cover} style={{ width: winWidth, height: carouselH }} radius={0} />
+                                <DramaCover
+                                    uri={w.cover}
+                                    style={{
+                                        width: winWidth,
+                                        height: carouselH,
+                                    }}
+                                    radius={0}
+                                />
                                 <LinearGradient
                                     pointerEvents="none"
-                                    colors={['rgba(0,0,0,0)', 'rgba(0,0,0,0.35)', 'rgba(0,0,0,0.88)']}
+                                    colors={[
+                                        'rgba(0,0,0,0)',
+                                        'rgba(0,0,0,0.35)',
+                                        'rgba(0,0,0,0.88)',
+                                    ]}
                                     style={styles.carouselShade}
                                 />
                                 <View style={styles.carouselInfo}>
                                     <View style={styles.carouselBadge}>
-                                        <T size={10.5} weight="700" color="#FFFFFF">{`${autoLabel} · 热门排行`}</T>
+                                        <T
+                                            size={10.5}
+                                            weight="700"
+                                            color="#FFFFFF"
+                                        >{`${autoLabel} · 热门排行`}</T>
                                     </View>
-                                    <T size={22} weight="800" color="#FFFFFF" numberOfLines={1} style={{ marginTop: 6, lineHeight: 29 }}>
+                                    <T
+                                        size={22}
+                                        weight="800"
+                                        color="#FFFFFF"
+                                        numberOfLines={1}
+                                        style={{ marginTop: 6, lineHeight: 29 }}
+                                    >
                                         {w.title}
                                     </T>
-                                    <T size={11.5} color="rgba(255,255,255,0.86)" numberOfLines={1} style={{ marginTop: 2 }}>
+                                    <T
+                                        size={11.5}
+                                        color="rgba(255,255,255,0.86)"
+                                        numberOfLines={1}
+                                        style={{ marginTop: 2 }}
+                                    >
                                         {meta}
                                     </T>
                                 </View>
@@ -753,7 +1111,10 @@ export function DramaScreen({
                                 styles.dot,
                                 {
                                     width: i === carouselIndex ? 22 : 6,
-                                    backgroundColor: i === carouselIndex ? '#FFFFFF' : 'rgba(255,255,255,0.55)',
+                                    backgroundColor:
+                                        i === carouselIndex
+                                            ? '#FFFFFF'
+                                            : 'rgba(255,255,255,0.55)',
                                 },
                             ]}
                         />
@@ -766,19 +1127,48 @@ export function DramaScreen({
     const renderFavorites = () => {
         if (favWorks.length === 0) {
             return (
-                <View style={[styles.errorCard, { backgroundColor: p.card, borderColor: p.cardBorder ?? p.line, marginTop: 8 }]}>
-                    <View style={[styles.errorIcon, { backgroundColor: p.surface2 }]}>
+                <View
+                    style={[
+                        styles.errorCard,
+                        {
+                            backgroundColor: p.card,
+                            borderColor: p.cardBorder ?? p.line,
+                            marginTop: 8,
+                        },
+                    ]}
+                >
+                    <View
+                        style={[
+                            styles.errorIcon,
+                            { backgroundColor: p.surface2 },
+                        ]}
+                    >
                         <Icon name="heart" size={24} color={p.muted} />
                     </View>
-                    <T size={14} weight="700" style={{ marginTop: 10 }}>还没有收藏</T>
-                    <T size={12} color={p.muted} style={{ marginTop: 5, textAlign: 'center', lineHeight: 18 }}>
+                    <T size={14} weight="700" style={{ marginTop: 10 }}>
+                        还没有收藏
+                    </T>
+                    <T
+                        size={12}
+                        color={p.muted}
+                        style={{
+                            marginTop: 5,
+                            textAlign: 'center',
+                            lineHeight: 18,
+                        }}
+                    >
                         在作品详情页点标题旁的红心，就能把喜欢的内容收在这里
                     </T>
                     <Pressable
                         onPress={() => selectCategory('anime')}
-                        style={[styles.retryBtn, { backgroundColor: p.ink, marginTop: 14 }]}
+                        style={[
+                            styles.retryBtn,
+                            { backgroundColor: p.ink, marginTop: 14 },
+                        ]}
                     >
-                        <T size={12.5} weight={700} color={p.bg}>去动漫找一部</T>
+                        <T size={12.5} weight={700} color={p.bg}>
+                            去动漫找一部
+                        </T>
                     </Pressable>
                 </View>
             );
@@ -787,21 +1177,37 @@ export function DramaScreen({
             <View style={styles.favList}>
                 {favorites.map(f => {
                     const prog = progressMap.get(f.work_key);
-                    const meta = [f.type_name, f.year, f.remarks].filter(Boolean).join(' · ');
+                    const meta = [f.type_name, f.year, f.remarks]
+                        .filter(Boolean)
+                        .join(' · ');
                     return (
                         <Pressable
                             key={f.work_key}
                             onPress={() => setDetailWork(favoriteToWork(f))}
                             style={({ pressed }) => [
                                 styles.favCard,
-                                { backgroundColor: p.card, borderColor: p.cardBorder ?? p.line, ...shadowFor(p) },
+                                {
+                                    backgroundColor: p.card,
+                                    borderColor: p.cardBorder ?? p.line,
+                                    ...shadowFor(p),
+                                },
                                 pressed && { opacity: 0.9 },
                             ]}
                         >
-                            <DramaCover uri={f.cover} style={styles.favCover} radius={14} />
+                            <DramaCover
+                                uri={f.cover}
+                                style={styles.favCover}
+                                radius={14}
+                            />
                             <View style={styles.favBody}>
                                 <View style={styles.favTitleRow}>
-                                    <T size={15.5} weight="800" color={p.ink} numberOfLines={1} style={{ flex: 1 }}>
+                                    <T
+                                        size={15.5}
+                                        weight="800"
+                                        color={p.ink}
+                                        numberOfLines={1}
+                                        style={{ flex: 1 }}
+                                    >
                                         {f.title}
                                     </T>
                                     <Pressable
@@ -810,24 +1216,60 @@ export function DramaScreen({
                                         style={styles.favHeart}
                                         accessibilityLabel="取消收藏"
                                     >
-                                        <Icon name="heartFill" size={19} color="#FF3B30" />
+                                        <Icon
+                                            name="heartFill"
+                                            size={19}
+                                            color="#FF3B30"
+                                        />
                                     </Pressable>
                                 </View>
                                 {meta ? (
-                                    <T size={11.5} weight="600" color={p.muted} numberOfLines={1} style={{ marginTop: 3 }}>
+                                    <T
+                                        size={11.5}
+                                        weight="600"
+                                        color={p.muted}
+                                        numberOfLines={1}
+                                        style={{ marginTop: 3 }}
+                                    >
                                         {meta}
                                     </T>
                                 ) : null}
-                                <T size={12} color={p.ink2} numberOfLines={2} style={{ marginTop: 5, lineHeight: 18 }}>
+                                <T
+                                    size={12}
+                                    color={p.ink2}
+                                    numberOfLines={2}
+                                    style={{ marginTop: 5, lineHeight: 18 }}
+                                >
                                     {f.desc || '暂无简介'}
                                 </T>
                                 <View style={styles.favBottom}>
-                                    <View style={[styles.sourceDot, { backgroundColor: f.source_id === 'bili' ? '#5AA9E6' : '#4CC38A' }]} />
-                                    <T size={11} weight="600" color={p.muted} numberOfLines={1} style={{ maxWidth: '52%' }}>
+                                    <View
+                                        style={[
+                                            styles.sourceDot,
+                                            {
+                                                backgroundColor:
+                                                    f.source_id === 'bili'
+                                                        ? '#5AA9E6'
+                                                        : '#4CC38A',
+                                            },
+                                        ]}
+                                    />
+                                    <T
+                                        size={11}
+                                        weight="600"
+                                        color={p.muted}
+                                        numberOfLines={1}
+                                        style={{ maxWidth: '52%' }}
+                                    >
                                         {f.source_name || '当前源'}
                                     </T>
                                     {prog ? (
-                                        <T size={11} color={p.faint} numberOfLines={1} style={{ marginLeft: 8 }}>
+                                        <T
+                                            size={11}
+                                            color={p.faint}
+                                            numberOfLines={1}
+                                            style={{ marginLeft: 8 }}
+                                        >
                                             {relTime(prog.updated_at)}
                                         </T>
                                     ) : null}
@@ -840,59 +1282,173 @@ export function DramaScreen({
         );
     };
 
-    const renderSearchContent = () => (
-        <View style={styles.sectionWrap}>
-            <View style={styles.sectionHead}>
-                <T size={17} weight="800" numberOfLines={1} style={{ flex: 1 }}>
-                    {`搜索「${searchTerm}」`}
-                </T>
-                <Pressable onPress={clearSearchState} hitSlop={8}>
-                    <T size={12.5} weight="700" color={p.muted}>取消</T>
-                </Pressable>
-            </View>
-            {showSearching ? (
-                <View style={{ paddingTop: 4 }}>
-                    <SkeletonGrid count={9} columns={3} />
-                </View>
-            ) : showError ? (
-                <View style={[styles.errorCard, { backgroundColor: p.card, borderColor: p.cardBorder ?? p.line }]}>
-                    <View style={[styles.errorIcon, { backgroundColor: p.surface2 }]}>
-                        <Icon name="tv" size={24} color={p.muted} />
-                    </View>
-                    <T size={14} weight={700} style={{ marginTop: 10 }}>
-                        {sourceInvalid ? showError : '搜索没有成功'}
+    const renderSearchContent = () => {
+        const hasResults = searchGroups.length > 0 || searchBili.length > 0;
+        const groupByKey = new Map(searchGroups.map(g => [g.work.key, g]));
+        return (
+            <View style={styles.sectionWrap}>
+                <View style={styles.sectionHead}>
+                    <T
+                        size={17}
+                        weight="800"
+                        numberOfLines={1}
+                        style={{ flex: 1 }}
+                    >
+                        {`搜索「${searchTerm}」`}
                     </T>
-                    {sourceInvalid ? null : (
-                        <T size={12} color={p.muted} style={{ marginTop: 5, textAlign: 'center', lineHeight: 18 }}>
-                            {showError}
+                    <Pressable onPress={clearSearchState} hitSlop={8}>
+                        <T size={12.5} weight="700" color={p.muted}>
+                            取消
                         </T>
-                    )}
-                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 14 }}>
-                        <Pressable onPress={() => void runSearch(searchTerm)} style={[styles.retryBtn, { backgroundColor: p.ink }]}>
-                            <T size={12.5} weight={700} color={p.bg}>重试</T>
-                        </Pressable>
-                        <Pressable onPress={() => setPluginOpen(true)} style={[styles.retryBtn, { backgroundColor: p.surface2 }]}>
-                            <T size={12.5} weight={700} color={p.ink2}>换一个源</T>
-                        </Pressable>
-                    </View>
+                    </Pressable>
                 </View>
-            ) : searchResults.length === 0 ? (
-                <View style={[styles.errorCard, { backgroundColor: p.card, borderColor: p.cardBorder ?? p.line }]}>
-                    <View style={[styles.errorIcon, { backgroundColor: p.surface2 }]}>
-                        <Icon name="search" size={24} color={p.muted} />
+                {showSearching ? (
+                    <View style={{ paddingTop: 4 }}>
+                        <SkeletonGrid count={9} columns={3} />
                     </View>
-                    <T size={14} weight={700} style={{ marginTop: 10 }}>
-                        没有找到「{searchTerm}」
-                    </T>
-                    <T size={12} color={p.muted} style={{ marginTop: 5, textAlign: 'center' }}>
-                        换个关键词，或者切换另一个追剧源再搜
-                    </T>
-                </View>
-            ) : (
-                renderGrid(searchResults)
-            )}
-        </View>
-    );
+                ) : showError ? (
+                    <View
+                        style={[
+                            styles.errorCard,
+                            {
+                                backgroundColor: p.card,
+                                borderColor: p.cardBorder ?? p.line,
+                            },
+                        ]}
+                    >
+                        <View
+                            style={[
+                                styles.errorIcon,
+                                { backgroundColor: p.surface2 },
+                            ]}
+                        >
+                            <Icon name="tv" size={24} color={p.muted} />
+                        </View>
+                        <T size={14} weight={700} style={{ marginTop: 10 }}>
+                            {sourceInvalid ? showError : '搜索没有成功'}
+                        </T>
+                        {sourceInvalid ? null : (
+                            <T
+                                size={12}
+                                color={p.muted}
+                                style={{
+                                    marginTop: 5,
+                                    textAlign: 'center',
+                                    lineHeight: 18,
+                                }}
+                            >
+                                {showError}
+                            </T>
+                        )}
+                        <View
+                            style={{
+                                flexDirection: 'row',
+                                gap: 8,
+                                marginTop: 14,
+                            }}
+                        >
+                            <Pressable
+                                onPress={() => void runSearch(searchTerm)}
+                                style={[
+                                    styles.retryBtn,
+                                    { backgroundColor: p.ink },
+                                ]}
+                            >
+                                <T size={12.5} weight={700} color={p.bg}>
+                                    重试
+                                </T>
+                            </Pressable>
+                            <Pressable
+                                onPress={openPlugin}
+                                style={[
+                                    styles.retryBtn,
+                                    { backgroundColor: p.surface2 },
+                                ]}
+                            >
+                                <T size={12.5} weight={700} color={p.ink2}>
+                                    换一个源
+                                </T>
+                            </Pressable>
+                        </View>
+                    </View>
+                ) : !hasResults ? (
+                    <View
+                        style={[
+                            styles.errorCard,
+                            {
+                                backgroundColor: p.card,
+                                borderColor: p.cardBorder ?? p.line,
+                            },
+                        ]}
+                    >
+                        <View
+                            style={[
+                                styles.errorIcon,
+                                { backgroundColor: p.surface2 },
+                            ]}
+                        >
+                            <Icon name="search" size={24} color={p.muted} />
+                        </View>
+                        <T size={14} weight={700} style={{ marginTop: 10 }}>
+                            没有找到「{searchTerm}」
+                        </T>
+                        <T
+                            size={12}
+                            color={p.muted}
+                            style={{ marginTop: 5, textAlign: 'center' }}
+                        >
+                            换个关键词，或者到「追剧插件」添加更多源再搜
+                        </T>
+                    </View>
+                ) : (
+                    <View style={{ gap: 16 }}>
+                        {searchFailedSources > 0 ? (
+                            <T size={11.5} color={p.muted}>
+                                {`有 ${searchFailedSources} 个源未响应，结果来自已响应的源`}
+                            </T>
+                        ) : null}
+                        {searchGroups.length > 0 ? (
+                            <View>
+                                <View style={styles.searchSectionHead}>
+                                    <T size={13} weight="800">
+                                        多源结果
+                                    </T>
+                                    <T
+                                        size={10.5}
+                                        color={p.faint}
+                                    >{`${searchGroups.length} 部 · 同名已合并`}</T>
+                                </View>
+                                {renderGrid(
+                                    searchGroups.map(g => g.work),
+                                    w => {
+                                        const g = groupByKey.get(w.key);
+                                        if (!g) return '';
+                                        return g.candidates.length > 1
+                                            ? `${g.candidates.length} 个源`
+                                            : g.candidates[0]?.sourceName || '';
+                                    },
+                                )}
+                            </View>
+                        ) : null}
+                        {searchBili.length > 0 ? (
+                            <View>
+                                <View style={styles.searchSectionHead}>
+                                    <T size={13} weight="800">
+                                        B站结果
+                                    </T>
+                                    <T
+                                        size={10.5}
+                                        color={p.faint}
+                                    >{`${searchBili.length} 个 · 不参与合并`}</T>
+                                </View>
+                                {renderGrid(searchBili)}
+                            </View>
+                        ) : null}
+                    </View>
+                )}
+            </View>
+        );
+    };
 
     const renderMainContent = () => {
         if (searchMode) return renderSearchContent();
@@ -900,8 +1456,13 @@ export function DramaScreen({
             return (
                 <View style={styles.sectionWrap}>
                     <View style={styles.sectionHead}>
-                        <T size={17} weight="800">我的收藏</T>
-                        <T size={11.5} color={p.faint}>{`共 ${favWorks.length} 部`}</T>
+                        <T size={17} weight="800">
+                            我的收藏
+                        </T>
+                        <T
+                            size={11.5}
+                            color={p.faint}
+                        >{`共 ${favWorks.length} 部`}</T>
                     </View>
                     {renderFavorites()}
                 </View>
@@ -911,21 +1472,44 @@ export function DramaScreen({
             cat === 'anime'
                 ? '动漫热门排行榜'
                 : cat === 'movie'
-                  ? '电影热门排行榜'
-                  : cat === 'hot'
-                    ? '热门推荐'
-                    : cat === 'jpkr'
-                      ? '日韩剧'
-                      : '欧美剧';
+                ? '电影热门排行榜'
+                : cat === 'hot'
+                ? '热门推荐'
+                : cat === 'jpkr'
+                ? '日韩剧'
+                : '欧美剧';
         return (
             <>
                 {renderCarousel()}
                 <View style={styles.sectionWrap}>
                     <View style={styles.sectionHead}>
-                        <T size={17} weight="800">{title}</T>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                            <View style={[styles.liveDot, { backgroundColor: error ? p.faint : '#36B37E' }]} />
-                            <T size={11.5} color={p.faint}>{loading ? '加载中…' : error ? `来自 ${activeSource?.name ?? '当前源'}` : '实时更新'}</T>
+                        <T size={17} weight="800">
+                            {title}
+                        </T>
+                        <View
+                            style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 5,
+                            }}
+                        >
+                            <View
+                                style={[
+                                    styles.liveDot,
+                                    {
+                                        backgroundColor: error
+                                            ? p.faint
+                                            : '#36B37E',
+                                    },
+                                ]}
+                            />
+                            <T size={11.5} color={p.faint}>
+                                {loading
+                                    ? '加载中…'
+                                    : error
+                                    ? `来自 ${activeSource?.name ?? '当前源'}`
+                                    : '实时更新'}
+                            </T>
                         </View>
                     </View>
 
@@ -934,47 +1518,128 @@ export function DramaScreen({
                             <SkeletonGrid count={9} columns={3} />
                         </View>
                     ) : showError ? (
-                        <View style={[styles.errorCard, { backgroundColor: p.card, borderColor: p.cardBorder ?? p.line }]}>
-                            <View style={[styles.errorIcon, { backgroundColor: p.surface2 }]}>
+                        <View
+                            style={[
+                                styles.errorCard,
+                                {
+                                    backgroundColor: p.card,
+                                    borderColor: p.cardBorder ?? p.line,
+                                },
+                            ]}
+                        >
+                            <View
+                                style={[
+                                    styles.errorIcon,
+                                    { backgroundColor: p.surface2 },
+                                ]}
+                            >
                                 <Icon name="tv" size={24} color={p.muted} />
                             </View>
                             <T size={14} weight={700} style={{ marginTop: 10 }}>
-                                {sourceInvalid ? showError : '这个源暂时没有响应'}
+                                {sourceInvalid
+                                    ? showError
+                                    : '这个源暂时没有响应'}
                             </T>
                             {sourceInvalid ? null : (
-                                <T size={12} color={p.muted} style={{ marginTop: 5, textAlign: 'center', lineHeight: 18 }}>
+                                <T
+                                    size={12}
+                                    color={p.muted}
+                                    style={{
+                                        marginTop: 5,
+                                        textAlign: 'center',
+                                        lineHeight: 18,
+                                    }}
+                                >
                                     {showError}
                                 </T>
                             )}
-                            <View style={{ flexDirection: 'row', gap: 8, marginTop: 14 }}>
+                            <View
+                                style={{
+                                    flexDirection: 'row',
+                                    gap: 8,
+                                    marginTop: 14,
+                                }}
+                            >
                                 <Pressable
                                     onPress={() => {
                                         if (!loading) void refresh();
                                     }}
-                                    style={[styles.retryBtn, { backgroundColor: p.ink }]}
+                                    style={[
+                                        styles.retryBtn,
+                                        { backgroundColor: p.ink },
+                                    ]}
                                 >
-                                    <T size={12.5} weight={700} color={p.bg}>重试</T>
+                                    <T size={12.5} weight={700} color={p.bg}>
+                                        重试
+                                    </T>
                                 </Pressable>
-                                <Pressable onPress={() => setPluginOpen(true)} style={[styles.retryBtn, { backgroundColor: p.surface2 }]}>
-                                    <T size={12.5} weight={700} color={p.ink2}>换一个源</T>
+                                <Pressable
+                                    onPress={openPlugin}
+                                    style={[
+                                        styles.retryBtn,
+                                        { backgroundColor: p.surface2 },
+                                    ]}
+                                >
+                                    <T size={12.5} weight={700} color={p.ink2}>
+                                        换一个源
+                                    </T>
                                 </Pressable>
                             </View>
                         </View>
                     ) : items.length === 0 ? (
-                        <View style={[styles.errorCard, { backgroundColor: p.card, borderColor: p.cardBorder ?? p.line }]}>
-                            <View style={[styles.errorIcon, { backgroundColor: p.surface2 }]}>
-                                <Icon name={cat === 'jpkr' || cat === 'west' ? 'film' : 'tv'} size={24} color={p.muted} />
+                        <View
+                            style={[
+                                styles.errorCard,
+                                {
+                                    backgroundColor: p.card,
+                                    borderColor: p.cardBorder ?? p.line,
+                                },
+                            ]}
+                        >
+                            <View
+                                style={[
+                                    styles.errorIcon,
+                                    { backgroundColor: p.surface2 },
+                                ]}
+                            >
+                                <Icon
+                                    name={
+                                        cat === 'jpkr' || cat === 'west'
+                                            ? 'film'
+                                            : 'tv'
+                                    }
+                                    size={24}
+                                    color={p.muted}
+                                />
                             </View>
                             <T size={14} weight={700} style={{ marginTop: 10 }}>
                                 {cat === 'jpkr' || cat === 'west'
-                                    ? `这个源暂时没有${cat === 'jpkr' ? '日韩' : '欧美'}内容`
+                                    ? `这个源暂时没有${
+                                          cat === 'jpkr' ? '日韩' : '欧美'
+                                      }内容`
                                     : '这里暂时没有内容'}
                             </T>
-                            <T size={12} color={p.muted} style={{ marginTop: 5, textAlign: 'center', lineHeight: 18 }}>
+                            <T
+                                size={12}
+                                color={p.muted}
+                                style={{
+                                    marginTop: 5,
+                                    textAlign: 'center',
+                                    lineHeight: 18,
+                                }}
+                            >
                                 下拉刷新，或者换一个追剧源试试
                             </T>
-                            <Pressable onPress={() => setPluginOpen(true)} style={[styles.retryBtn, { backgroundColor: p.ink, marginTop: 14 }]}>
-                                <T size={12.5} weight={700} color={p.bg}>换一个源</T>
+                            <Pressable
+                                onPress={openPlugin}
+                                style={[
+                                    styles.retryBtn,
+                                    { backgroundColor: p.ink, marginTop: 14 },
+                                ]}
+                            >
+                                <T size={12.5} weight={700} color={p.bg}>
+                                    换一个源
+                                </T>
                             </Pressable>
                         </View>
                     ) : (
@@ -983,24 +1648,59 @@ export function DramaScreen({
                             {cat !== 'hot' ? (
                                 <View style={styles.listFooter}>
                                     {loadingMore ? (
-                                        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                                            <ActivityIndicator size="small" color={p.muted} />
-                                            <T size={11.5} color={p.muted} style={{ marginLeft: 8 }}>正在加载更多…</T>
+                                        <View
+                                            style={{
+                                                flexDirection: 'row',
+                                                alignItems: 'center',
+                                            }}
+                                        >
+                                            <ActivityIndicator
+                                                size="small"
+                                                color={p.muted}
+                                            />
+                                            <T
+                                                size={11.5}
+                                                color={p.muted}
+                                                style={{ marginLeft: 8 }}
+                                            >
+                                                正在加载更多…
+                                            </T>
                                         </View>
                                     ) : loadMoreError ? (
                                         <View style={{ alignItems: 'center' }}>
-                                            <T size={11.5} color={p.muted}>{loadMoreError}</T>
+                                            <T size={11.5} color={p.muted}>
+                                                {loadMoreError}
+                                            </T>
                                             <Pressable
-                                                onPress={() => void loadMore(true)}
-                                                style={[styles.retryBtn, { backgroundColor: p.ink, marginTop: 8 }]}
+                                                onPress={() =>
+                                                    void loadMore(true)
+                                                }
+                                                style={[
+                                                    styles.retryBtn,
+                                                    {
+                                                        backgroundColor: p.ink,
+                                                        marginTop: 8,
+                                                    },
+                                                ]}
                                             >
-                                                <T size={12} weight={700} color={p.bg}>重新加载</T>
+                                                <T
+                                                    size={12}
+                                                    weight={700}
+                                                    color={p.bg}
+                                                >
+                                                    重新加载
+                                                </T>
                                             </Pressable>
                                         </View>
                                     ) : hasMore ? (
-                                        <T size={11} color={p.faint}>上滑继续加载 · 已显示 {items.length} 部</T>
+                                        <T size={11} color={p.faint}>
+                                            上滑继续加载 · 已显示 {items.length}{' '}
+                                            部
+                                        </T>
                                     ) : (
-                                        <T size={11} color={p.faint}>已经到底了 · 共 {items.length} 部</T>
+                                        <T size={11} color={p.faint}>
+                                            已经到底了 · 共 {items.length} 部
+                                        </T>
                                     )}
                                 </View>
                             ) : null}
@@ -1023,22 +1723,55 @@ export function DramaScreen({
                 onScroll={handleScroll}
                 onScrollEndDrag={handleScroll}
                 refreshControl={
-                    <RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={p.muted} colors={[p.ink]} />
+                    <RefreshControl
+                        refreshing={refreshing}
+                        onRefresh={() => void refresh()}
+                        tintColor={p.muted}
+                        colors={[p.ink]}
+                    />
                 }
             >
-                <View style={[styles.topBar, { backgroundColor: p.screenBg === 'transparent' ? 'transparent' : p.screenBg }]}>
+                <View
+                    style={[
+                        styles.topBar,
+                        {
+                            backgroundColor:
+                                p.screenBg === 'transparent'
+                                    ? 'transparent'
+                                    : p.screenBg,
+                        },
+                    ]}
+                >
                     <Pressable
-                        onPress={() => setPluginOpen(true)}
+                        onPress={openPlugin}
                         style={({ pressed }) => [
                             styles.circleBtn,
-                            { backgroundColor: p.card, borderColor: p.cardBorder ?? p.line, ...shadowFor(p) },
+                            {
+                                backgroundColor: p.card,
+                                borderColor: p.cardBorder ?? p.line,
+                                ...shadowFor(p),
+                            },
                             pressed && { opacity: 0.72 },
                         ]}
                         accessibilityLabel="切换追剧源"
                     >
-                        <Icon name="plugins" size={19} color={p.ink} strokeWidth={2} />
+                        <Icon
+                            name="plugins"
+                            size={19}
+                            color={p.ink}
+                            strokeWidth={2}
+                        />
                     </Pressable>
-                    <View style={[styles.searchCapsule, { backgroundColor: p.card, borderColor: p.cardBorder ?? p.line, ...shadowFor(p) }]}>
+                    <View
+                        style={[
+                            styles.searchCapsule,
+                            {
+                                backgroundColor: p.card,
+                                borderColor: p.cardBorder ?? p.line,
+                                ...shadowFor(p),
+                            },
+                        ]}
+                    >
                         <Icon name="search" size={16} color={p.muted} />
                         <TextInput
                             value={query}
@@ -1066,28 +1799,60 @@ export function DramaScreen({
                         onPress={() => onOpenDownloads?.()}
                         style={({ pressed }) => [
                             styles.circleBtn,
-                            { backgroundColor: p.card, borderColor: p.cardBorder ?? p.line, ...shadowFor(p) },
+                            {
+                                backgroundColor: p.card,
+                                borderColor: p.cardBorder ?? p.line,
+                                ...shadowFor(p),
+                            },
                             pressed && { opacity: 0.72 },
                         ]}
                         accessibilityLabel="下载管理"
                     >
-                        <Icon name="download" size={19} color={p.ink} strokeWidth={2} />
+                        <Icon
+                            name="download"
+                            size={19}
+                            color={p.ink}
+                            strokeWidth={2}
+                        />
                     </Pressable>
                     <Pressable
                         onPress={() => onOpenSettings?.()}
                         style={({ pressed }) => [
                             styles.circleBtn,
-                            { backgroundColor: p.card, borderColor: p.cardBorder ?? p.line, ...shadowFor(p) },
+                            {
+                                backgroundColor: p.card,
+                                borderColor: p.cardBorder ?? p.line,
+                                ...shadowFor(p),
+                            },
                             pressed && { opacity: 0.72 },
                         ]}
                         accessibilityLabel="追剧配置"
                     >
-                        <Icon name="settings" size={19} color={p.ink} strokeWidth={2} />
+                        <Icon
+                            name="settings"
+                            size={19}
+                            color={p.ink}
+                            strokeWidth={2}
+                        />
                     </Pressable>
                 </View>
 
-                <View style={[styles.catSticky, { backgroundColor: 'transparent' }]}>
-                    <View style={[styles.catRow, { backgroundColor: sheetBgOf(p), borderColor: p.cardBorder ?? p.line, ...shadowFor(p) }]}>
+                <View
+                    style={[
+                        styles.catSticky,
+                        { backgroundColor: 'transparent' },
+                    ]}
+                >
+                    <View
+                        style={[
+                            styles.catRow,
+                            {
+                                backgroundColor: sheetBgOf(p),
+                                borderColor: p.cardBorder ?? p.line,
+                                ...shadowFor(p),
+                            },
+                        ]}
+                    >
                         {DRAMA_CATEGORIES.map(c => {
                             const active = !searchMode && cat === c.id;
                             return (
@@ -1106,7 +1871,11 @@ export function DramaScreen({
                                     <View
                                         style={[
                                             styles.catUnderline,
-                                            { backgroundColor: active ? p.ink : 'transparent' },
+                                            {
+                                                backgroundColor: active
+                                                    ? p.ink
+                                                    : 'transparent',
+                                            },
                                         ]}
                                     />
                                 </Pressable>
@@ -1118,98 +1887,70 @@ export function DramaScreen({
                 <View style={styles.pageBody}>{renderMainContent()}</View>
             </ScrollView>
 
-            {/* 追剧源切换小窗：上部居中，简洁无长说明 */}
-            <Modal visible={pluginOpen} transparent animationType="fade" onRequestClose={() => setPluginOpen(false)}>
-                <View style={[styles.pluginMask, { backgroundColor: p.scrim, paddingTop: Math.round(winHeight * 0.18) }]}>
-                    <Pressable style={StyleSheet.absoluteFill} onPress={() => setPluginOpen(false)} />
-                    <View
-                        style={[
-                            styles.pluginCard,
-                            { backgroundColor: sheetBgOf(p), borderColor: p.cardBorder ?? p.line, width: Math.min(326, winWidth - 48) },
-                        ]}
-                    >
-                        <View style={styles.pluginHead}>
-                            <T size={17} weight="800" color={p.ink}>切换追剧源</T>
-                            <Pressable
-                                onPress={() => setPluginOpen(false)}
-                                style={[styles.pluginClose, { backgroundColor: p.surface2 }]}
-                                accessibilityLabel="关闭"
-                            >
-                                <Icon name="close" size={16} color={p.ink2} />
-                            </Pressable>
-                        </View>
-                        <View style={{ gap: 8 }}>
-                            {sources.map(s => {
-                                const active = s.id === activeSourceId;
-                                return (
-                                    <Pressable
-                                        key={s.id}
-                                        onPress={() => switchSource(s.id)}
-                                        style={[
-                                            styles.pluginRow,
-                                            {
-                                                backgroundColor: p.card,
-                                                borderColor: active ? p.ink : (p.cardBorder ?? p.line),
-                                                borderWidth: active ? 1.5 : 1,
-                                            },
-                                        ]}
-                                    >
-                                        <View
-                                            style={[
-                                                styles.pluginBadge,
-                                                { backgroundColor: active ? p.ink : p.surface2 },
-                                            ]}
-                                        >
-                                            <Icon
-                                                name={s.kind === 'bili' ? 'tv' : 'film'}
-                                                size={18}
-                                                color={active ? (p.mode === 'dark' ? '#121212' : '#FFFFFF') : p.ink2}
-                                            />
-                                        </View>
-                                        <T size={14} weight="800" color={p.ink} numberOfLines={1} style={{ flex: 1, marginLeft: 11 }}>
-                                            {s.name}
-                                        </T>
-                                        {active ? (
-                                            <View style={[styles.pluginCheck, { backgroundColor: p.ink }]}>
-                                                <Icon name="check" size={12} color={p.bg} strokeWidth={2.6} />
-                                            </View>
-                                        ) : (
-                                            <View style={[styles.pluginRadio, { borderColor: p.line2 }]} />
-                                        )}
-                                    </Pressable>
-                                );
-                            })}
-                        </View>
-                        <View style={[styles.pluginDivider, { backgroundColor: p.line }]} />
-                        <Pressable
-                            onPress={() => {
-                                setPluginOpen(false);
-                                onOpenSettings?.();
-                            }}
-                            style={styles.pluginManage}
-                        >
-                            <T size={13.5} weight="800" color={p.ink2}>管理追剧插件</T>
-                            <Icon name="next" size={14} color={p.ink2} />
-                        </Pressable>
-                    </View>
-                </View>
-            </Modal>
+            {/* 追剧源切换：限高滚动 + 全部源测速，最快一键切换，其余源仍可手动选 */}
+            <DramaSourceSheet
+                visible={pluginOpen}
+                entries={sources.map<DramaSourceSheetEntry>(s => {
+                    const speed = pluginSpeeds[s.id];
+                    return {
+                        key: s.id,
+                        source: s,
+                        active: s.id === activeSourceId,
+                        state:
+                            speed?.state ??
+                            (s.kind === 'bili' ? 'skip' : 'testing'),
+                        ms: speed?.ms,
+                    };
+                })}
+                testingAll={sources.some(
+                    s =>
+                        s.kind !== 'bili' &&
+                        (!pluginSpeeds[s.id] ||
+                            pluginSpeeds[s.id]!.state === 'testing'),
+                )}
+                onClose={() => setPluginOpen(false)}
+                onRetest={retestPlugins}
+                onPick={key => {
+                    if (key === activeSourceId) {
+                        setPluginOpen(false);
+                        return;
+                    }
+                    switchSource(key);
+                }}
+                onManage={() => {
+                    setPluginOpen(false);
+                    onOpenSettings?.();
+                }}
+            />
 
             {/* 详情页：播放器打开时先隐藏，退出播放器后回到详情 */}
             <DramaDetailModal
                 visible={!playerActive}
                 work={detailWork}
-                source={detailWork ? sources.find(s => s.id === detailWork.sourceId) : undefined}
+                source={
+                    detailWork
+                        ? sources.find(s => s.id === detailWork.sourceId)
+                        : undefined
+                }
+                sources={sources}
                 detail={detail}
                 loading={detailLoading}
                 error={detailError}
+                knownCandidates={
+                    detailWork
+                        ? searchGroups.find(
+                              g =>
+                                  g.work.key === detailWork.key ||
+                                  g.candidates.some(
+                                      c => c.work.key === detailWork.key,
+                                  ),
+                          )?.candidates
+                        : undefined
+                }
                 onRetry={() => setDetailTick(t => t + 1)}
                 onClose={() => setDetailWork(null)}
                 onPlay={playEpisode}
-                onSwitchSource={() => {
-                    setDetailWork(null);
-                    setPluginOpen(true);
-                }}
+                onSwitchWork={switchDetailToSource}
             />
         </View>
     );
@@ -1234,24 +1975,37 @@ function DramaDetailModal({
     visible,
     work,
     source,
+    sources,
     detail,
     loading,
     error,
+    knownCandidates,
     onRetry,
     onClose,
     onPlay,
-    onSwitchSource,
+    onSwitchWork,
 }: {
     visible: boolean;
     work: DramaWork | null;
     source?: DramaSource;
+    sources: DramaSource[];
     detail: DramaDetail | null;
     loading: boolean;
     error: string | null;
+    knownCandidates?: DramaSearchCandidate[];
     onRetry: () => void;
     onClose: () => void;
-    onPlay: (detail: DramaDetail, epIndex: number, source: DramaSource, positionSec?: number) => void;
-    onSwitchSource: () => void;
+    onPlay: (
+        detail: DramaDetail,
+        epIndex: number,
+        source: DramaSource,
+        positionSec?: number,
+    ) => void;
+    onSwitchWork: (
+        work: DramaWork,
+        epIndex: number,
+        positionSec: number,
+    ) => void;
 }) {
     const p = usePalette();
     const dbVer = useDbVersion();
@@ -1260,9 +2014,20 @@ function DramaDetailModal({
     const pageWidth = Math.max(240, winWidth - 36);
     const chipW = Math.floor((pageWidth - EP_GAP * (EP_COLS - 1)) / EP_COLS);
 
-    const [active, setActive] = useState<{ key: string; ep: number } | null>(null);
+    const [active, setActive] = useState<{ key: string; ep: number } | null>(
+        null,
+    );
     const [epPage, setEpPage] = useState(0);
     const [descOpen, setDescOpen] = useState(false);
+    const [srcSheetOpen, setSrcSheetOpen] = useState(false);
+    const [srcCandidates, setSrcCandidates] = useState<
+        { source: DramaSource; work: DramaWork; active: boolean }[]
+    >([]);
+    const [srcSpeeds, setSrcSpeeds] = useState<
+        Record<string, SourceSpeedState>
+    >({});
+    const [srcSearching, setSrcSearching] = useState(false);
+    const srcSpeedSeq = useRef(0);
     const pagerRef = useRef<any>(null);
     const rangeRef = useRef<any>(null);
     const rangeXRef = useRef<Record<number, number>>({});
@@ -1272,16 +2037,27 @@ function DramaDetailModal({
 
     const workKey = work?.key ?? '';
     const matchedDetail = detail && detail.work.key === workKey ? detail : null;
+
+    // 切到另一部剧的源后关闭上次的换源弹窗，避免残留测速结果
+    useEffect(() => {
+        srcSpeedSeq.current += 1;
+        setSrcSheetOpen(false);
+        setSrcCandidates([]);
+        setSrcSpeeds({});
+        setSrcSearching(false);
+    }, [workKey]);
     const total = matchedDetail?.episodes.length ?? 0;
     const playbackSession = playback.session;
     const playbackEp =
-        playbackSession && playbackSession.detail.work.key === workKey ? playbackSession.epIndex : null;
+        playbackSession && playbackSession.detail.work.key === workKey
+            ? playbackSession.epIndex
+            : null;
     const activeEp =
         playbackEp !== null && playbackEp < total
             ? playbackEp
             : active && active.key === workKey && active.ep < total
-              ? active.ep
-              : null;
+            ? active.ep
+            : null;
     const pageCount = Math.max(1, Math.ceil(total / EP_PAGE_SIZE));
     const rawFavorites = useMemo(() => listDramaFavorites(), [dbVer]);
     const favoriteIdentity = work
@@ -1312,7 +2088,11 @@ function DramaDetailModal({
             return;
         }
         if (!detail || detail.work.key !== work.key) return;
-        const needInit = !wasVisibleRef.current || initKeyRef.current !== work.key || !active || active.key !== work.key;
+        const needInit =
+            !wasVisibleRef.current ||
+            initKeyRef.current !== work.key ||
+            !active ||
+            active.key !== work.key;
         if (!needInit) return;
         wasVisibleRef.current = true;
         initKeyRef.current = work.key;
@@ -1323,18 +2103,28 @@ function DramaDetailModal({
             return;
         }
         const prog = listDramaProgress().find(x => x.bvid === work.key);
-        const idx = prog ? Math.min(Math.max(0, prog.current_episode - 1), eps.length - 1) : 0;
+        const idx = prog
+            ? Math.min(Math.max(0, prog.current_episode - 1), eps.length - 1)
+            : 0;
         setActive({ key: work.key, ep: idx });
         const pg = Math.floor(idx / EP_PAGE_SIZE);
         setEpPage(pg);
-        requestAnimationFrame(() => pagerRef.current?.scrollTo({ x: pg * pageWidth, animated: false }));
-         
+        requestAnimationFrame(() =>
+            pagerRef.current?.scrollTo({ x: pg * pageWidth, animated: false }),
+        );
     }, [visible, workKey, detail, active, pageWidth]);
 
     // 自动连播 / 全屏播放切集后，让内嵌选集页与顶部范围标签跟着当前播放集翻页
     useEffect(() => {
-        if (!visible || !work || total === 0 || playbackEp === null || playbackEp >= total) {
-            if (!visible || playbackEp === null) lastPlaybackEpRef.current = null;
+        if (
+            !visible ||
+            !work ||
+            total === 0 ||
+            playbackEp === null ||
+            playbackEp >= total
+        ) {
+            if (!visible || playbackEp === null)
+                lastPlaybackEpRef.current = null;
             return;
         }
         if (lastPlaybackEpRef.current === playbackEp) return;
@@ -1343,7 +2133,12 @@ function DramaDetailModal({
         const pg = Math.floor(playbackEp / EP_PAGE_SIZE);
         setEpPage(prev => {
             if (prev !== pg) {
-                requestAnimationFrame(() => pagerRef.current?.scrollTo({ x: pg * pageWidth, animated: false }));
+                requestAnimationFrame(() =>
+                    pagerRef.current?.scrollTo({
+                        x: pg * pageWidth,
+                        animated: false,
+                    }),
+                );
             }
             return pg;
         });
@@ -1353,7 +2148,6 @@ function DramaDetailModal({
     useEffect(() => {
         if (!visible) return;
         pagerRef.current?.scrollTo({ x: epPage * pageWidth, animated: false });
-         
     }, [pageWidth]);
 
     // 顶部集数范围标签跟随当前页横向滚动，保证当前范围始终可见
@@ -1378,6 +2172,7 @@ function DramaDetailModal({
         .filter(Boolean)
         .join(' · ');
     const descText = (shown?.desc || work.desc || '').trim();
+    const modalCover = shown?.cover || work.cover || '';
     const descFoldable = descText.length > 48;
     const detailReady = !!shown && !!source && !error;
     const pages: DramaEpisode[][] = [];
@@ -1413,10 +2208,117 @@ function DramaDetailModal({
     const selectEpisode = (idx: number) => {
         if (!shown || idx < 0 || idx >= shown.episodes.length) return;
         setActive({ key: work.key, ep: idx });
-        if (playbackEp !== null && playbackEp !== idx) playback.switchEpisode(idx);
+        if (playbackEp !== null && playbackEp !== idx)
+            playback.switchEpisode(idx);
         const pg = Math.floor(idx / EP_PAGE_SIZE);
         setEpPage(pg);
         pagerRef.current?.scrollTo({ x: pg * pageWidth, animated: true });
+    };
+
+    const openSourceSheet = async () => {
+        if (!work) return;
+        const seq = ++srcSpeedSeq.current;
+        setSrcSheetOpen(true);
+        setSrcSearching(false);
+        const initial: {
+            source: DramaSource;
+            work: DramaWork;
+            active: boolean;
+        }[] = [];
+        const seen = new Set<string>();
+        if (source) {
+            initial.push({ source, work: shown?.work ?? work, active: true });
+            seen.add(source.id);
+        }
+        for (const cand of knownCandidates ?? []) {
+            if (seen.has(cand.sourceId)) continue;
+            const src = sources.find(s => s.id === cand.sourceId);
+            if (!src) continue;
+            seen.add(src.id);
+            initial.push({ source: src, work: cand.work, active: false });
+        }
+        setSrcCandidates(initial);
+        const initSpeeds: Record<string, SourceSpeedState> = {};
+        for (const c of initial) initSpeeds[c.source.id] = { state: 'testing' };
+        setSrcSpeeds(initSpeeds);
+
+        const testOne = (cand: {
+            source: DramaSource;
+            work: DramaWork;
+            active: boolean;
+        }) => {
+            void testDramaWorkSpeed(cand.source, cand.work).then(res => {
+                if (seq !== srcSpeedSeq.current) return;
+                if (res.ok && res.detail) {
+                    setCachedDrama(
+                        detailCacheKey(res.detail.work.key),
+                        res.detail,
+                    );
+                    setSrcSpeeds(prev => ({
+                        ...prev,
+                        [cand.source.id]: { state: 'ok', ms: res.ms },
+                    }));
+                } else {
+                    setSrcSpeeds(prev => ({
+                        ...prev,
+                        [cand.source.id]: { state: 'error', error: res.error },
+                    }));
+                }
+            });
+        };
+        for (const c of initial) testOne(c);
+
+        const missing = sources.filter(
+            s => s.kind === 'cms' && !!s.api && !seen.has(s.id),
+        );
+        if (missing.length === 0) return;
+        setSrcSearching(true);
+        try {
+            const found = await findDramaAlternatives(missing, work, 6000);
+            if (seq !== srcSpeedSeq.current) return;
+            const added: {
+                source: DramaSource;
+                work: DramaWork;
+                active: boolean;
+            }[] = [];
+            for (const cand of found) {
+                if (seen.has(cand.sourceId)) continue;
+                const src = sources.find(s => s.id === cand.sourceId);
+                if (!src) continue;
+                seen.add(src.id);
+                added.push({ source: src, work: cand.work, active: false });
+            }
+            if (added.length > 0) {
+                setSrcCandidates(prev => [...prev, ...added]);
+                const testing: Record<string, SourceSpeedState> = {};
+                for (const c of added)
+                    testing[c.source.id] = { state: 'testing' };
+                setSrcSpeeds(prev => ({ ...prev, ...testing }));
+                for (const c of added) testOne(c);
+            }
+        } catch {
+            // 找其他源失败时保留已列出的源
+        } finally {
+            if (seq === srcSpeedSeq.current) setSrcSearching(false);
+        }
+    };
+
+    const pickDetailSource = (sourceId: string) => {
+        const cand = srcCandidates.find(c => c.source.id === sourceId);
+        if (!cand) return;
+        setSrcSheetOpen(false);
+        if (source && cand.source.id === source.id) return;
+        const ep = activeEp ?? 0;
+        const sessionMatches =
+            !!playbackSession &&
+            playbackSession.detail.work.key === workKey &&
+            playbackSession.source.id === source?.id;
+        const saved = listDramaProgress().find(x => x.bvid === workKey);
+        const pos = sessionMatches
+            ? playback.current
+            : saved?.position_sec ?? 0;
+        if (sessionMatches) playback.persistNow(pos);
+        onSwitchWork(cand.work, ep, pos);
     };
 
     const closeDetail = () => {
@@ -1431,230 +2333,542 @@ function DramaDetailModal({
     };
 
     return (
-        <Modal visible={visible} transparent animationType="slide" onRequestClose={closeDetail}>
+        <Modal
+            visible={visible}
+            transparent
+            animationType="slide"
+            onRequestClose={closeDetail}
+        >
             {visible ? (
                 <GestureHandlerRootView style={{ flex: 1 }}>
-                <View style={{ flex: 1, backgroundColor: p.bg }}>
-                    {p.screenBg === 'transparent' ? <SceneBackdrop /> : null}
-                <SafeAreaView style={{ flex: 1, backgroundColor: 'transparent' }} edges={['top', 'bottom']}>
-                    <View style={styles.modalHead}>
-                        <RoundButton icon="back" onPress={closeDetail} />
-                        <T size={15} weight="700" style={{ flex: 1, textAlign: 'center' }} numberOfLines={1}>
-                            {title}
-                        </T>
-                        <View style={{ width: 38 }} />
-                    </View>
-
-                    {/* 方案 B：画面通栏 16:9 贴边，顶部栏在画面之上，标题/简介/选集保持 18dp 边距 */}
-                    <View style={[styles.inlinePlayerWrap, { backgroundColor: '#07090D' }]}>
-                            {loading ? (
-                                <View style={styles.inlineState}>
-                                    <ActivityIndicator color="rgba(255,255,255,0.82)" />
-                                    <T size={11.5} color="rgba(255,255,255,0.68)" style={{ marginTop: 7 }}>正在获取详情…</T>
-                                </View>
-                            ) : error || !shown || !source ? (
-                                <View style={styles.inlineState}>
-                                    <T size={12} color="rgba(255,255,255,0.68)" style={{ textAlign: 'center', lineHeight: 18 }}>
-                                        {error || '详情加载失败'}
-                                    </T>
-                                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 9 }}>
-                                        <Pressable onPress={onRetry} style={[styles.retryBtn, { backgroundColor: p.ink }]}>
-                                            <T size={11.5} weight={700} color={p.bg}>重试</T>
-                                        </Pressable>
-                                        <Pressable onPress={onSwitchSource} style={[styles.retryBtn, { backgroundColor: 'rgba(255,255,255,0.14)' }]}>
-                                            <T size={11.5} weight={700} color="#FFFFFF">换一个源</T>
-                                        </Pressable>
-                                    </View>
-                                </View>
-                            ) : activeEp === null ? (
-                                <View style={styles.inlineState}>
-                                    <ActivityIndicator color="rgba(255,255,255,0.82)" />
-                                </View>
-                            ) : (
-                                <DramaInlinePlayer
-                                    detail={shown}
-                                    source={source}
-                                    epIndex={activeEp}
-                                    onFullscreen={(idx, pos) => onPlay(shown, idx, source, pos)}
-                                    onNextEpisode={() => selectEpisode(activeEp + 1)}
-                                />
-                            )}
-                    </View>
-
-                    <View style={{ flex: 1, paddingHorizontal: 18 }}>
-                        <View style={styles.detailTitleRow}>
-                            <T
-                                size={20}
-                                weight="800"
-                                color={p.ink}
-                                numberOfLines={1}
-                                adjustsFontSizeToFit
-                                minimumFontScale={0.72}
-                                style={{ flex: 1, lineHeight: 26 }}
-                            >
-                                {title}
-                            </T>
-                            <Pressable
-                                onPress={toggleFavorite}
-                                hitSlop={10}
-                                style={styles.detailFavBtn}
-                                accessibilityLabel={favorite ? '取消收藏' : '收藏'}
-                            >
-                                <Icon
-                                    name={favorite ? 'heartFill' : 'heart'}
-                                    size={23}
-                                    color={favorite ? '#FF3B30' : p.muted}
-                                    strokeWidth={2}
-                                />
-                            </Pressable>
-                        </View>
-                        {infoLine ? (
-                            <T
-                                size={11}
-                                color={p.muted}
-                                numberOfLines={1}
-                                adjustsFontSizeToFit
-                                minimumFontScale={0.78}
-                                style={{ marginTop: 3 }}
-                            >
-                                {infoLine}
-                            </T>
+                    <View style={{ flex: 1, backgroundColor: p.bg }}>
+                        {p.screenBg === 'transparent' ? (
+                            <SceneBackdrop />
                         ) : null}
-
-                        {detailReady ? (
-                            <View style={styles.descRow}>
-                                <T size={12.5} color={p.ink2} style={{ flex: 1, lineHeight: 19 }} numberOfLines={2}>
-                                    {descText || '暂无简介'}
-                                </T>
-                                {descFoldable ? (
-                                    <Pressable onPress={() => setDescOpen(true)} hitSlop={8} style={styles.descMore}>
-                                        <T size={11.5} weight="800" color={p.ink2}>展开</T>
-                                    </Pressable>
-                                ) : null}
-                            </View>
-                        ) : null}
-
-                        {detailReady && total > 0 ? (
-                            <View style={{ marginTop: 8, flex: 1 }}>
-                                <View style={styles.epHead}>
-                                    <T size={14} weight="800" color={p.ink}>选集</T>
-                                    <T size={11} color={p.faint}>共 {total} 集</T>
-                                </View>
-                                <ScrollView
-                                    ref={rangeRef}
-                                    horizontal
-                                    showsHorizontalScrollIndicator={false}
-                                    style={{ marginTop: 5, flexGrow: 0 }}
-                                    contentContainerStyle={{ gap: 6, alignItems: 'center' }}
+                        <SafeAreaView
+                            style={{ flex: 1, backgroundColor: 'transparent' }}
+                            edges={['top', 'bottom']}
+                        >
+                            <View style={styles.modalHead}>
+                                <RoundButton
+                                    icon="back"
+                                    onPress={closeDetail}
+                                />
+                                <T
+                                    size={15}
+                                    weight="700"
+                                    style={{ flex: 1, textAlign: 'center' }}
+                                    numberOfLines={1}
                                 >
-                                    {pages.map((_, pg) => {
-                                        const start = pg * EP_PAGE_SIZE + 1;
-                                        const end = Math.min(total, (pg + 1) * EP_PAGE_SIZE);
-                                        const tabActive = pg === epPage;
-                                        return (
-                                            <Pressable
-                                                key={`range-${pg}`}
-                                                onLayout={e => {
-                                                    rangeXRef.current[pg] = e.nativeEvent.layout.x;
+                                    {title}
+                                </T>
+                                <View style={{ width: 38 }} />
+                            </View>
+
+                            {/* 方案 B：画面通栏 16:9 贴边，顶部栏在画面之上，标题/简介/选集保持 18dp 边距 */}
+                            <View
+                                style={[
+                                    styles.inlinePlayerWrap,
+                                    { backgroundColor: '#07090D' },
+                                ]}
+                            >
+                                {loading || (!shown && !error) ? (
+                                    <View
+                                        pointerEvents="none"
+                                        style={StyleSheet.absoluteFill}
+                                    >
+                                        {modalCover ? (
+                                            <Image
+                                                source={{
+                                                    uri: modalCover,
+                                                    headers:
+                                                        coverHeaders(
+                                                            modalCover,
+                                                        ),
                                                 }}
-                                                onPress={() => goPage(pg)}
+                                                resizeMode="cover"
+                                                blurRadius={12}
+                                                style={StyleSheet.absoluteFill}
+                                            />
+                                        ) : null}
+                                        <View
+                                            style={[
+                                                StyleSheet.absoluteFill,
+                                                {
+                                                    backgroundColor:
+                                                        'rgba(7,9,13,0.68)',
+                                                },
+                                            ]}
+                                        />
+                                    </View>
+                                ) : null}
+                                {loading ? (
+                                    <View style={styles.inlineState}>
+                                        <ActivityIndicator color="rgba(255,255,255,0.82)" />
+                                        <T
+                                            size={11.5}
+                                            color="rgba(255,255,255,0.68)"
+                                            style={{ marginTop: 7 }}
+                                        >
+                                            正在获取详情…
+                                        </T>
+                                    </View>
+                                ) : error || !shown || !source ? (
+                                    <View style={styles.inlineState}>
+                                        <T
+                                            size={12}
+                                            color="rgba(255,255,255,0.68)"
+                                            style={{
+                                                textAlign: 'center',
+                                                lineHeight: 18,
+                                            }}
+                                        >
+                                            {error || '详情加载失败'}
+                                        </T>
+                                        <View
+                                            style={{
+                                                flexDirection: 'row',
+                                                gap: 8,
+                                                marginTop: 9,
+                                            }}
+                                        >
+                                            <Pressable
+                                                onPress={onRetry}
                                                 style={[
-                                                    styles.rangeTab,
+                                                    styles.retryBtn,
+                                                    { backgroundColor: p.ink },
+                                                ]}
+                                            >
+                                                <T
+                                                    size={11.5}
+                                                    weight={700}
+                                                    color={p.bg}
+                                                >
+                                                    重试
+                                                </T>
+                                            </Pressable>
+                                            <Pressable
+                                                onPress={() =>
+                                                    void openSourceSheet()
+                                                }
+                                                style={[
+                                                    styles.retryBtn,
                                                     {
-                                                        backgroundColor: tabActive ? p.ink : p.card,
-                                                        borderColor: tabActive ? p.ink : (p.cardBorder ?? p.line),
+                                                        backgroundColor:
+                                                            'rgba(255,255,255,0.14)',
                                                     },
                                                 ]}
                                             >
-                                                <T size={11} weight={tabActive ? '800' : '600'} color={tabActive ? p.bg : p.ink2}>
-                                                    {`${start}-${end}`}
+                                                <T
+                                                    size={11.5}
+                                                    weight={700}
+                                                    color="#FFFFFF"
+                                                >
+                                                    换一个源
                                                 </T>
                                             </Pressable>
-                                        );
-                                    })}
-                                </ScrollView>
-                                <ScrollView
-                                    ref={pagerRef}
-                                    horizontal
-                                    pagingEnabled
-                                    scrollEnabled={pageCount > 1}
-                                    showsHorizontalScrollIndicator={false}
-                                    bounces={false}
-                                    onMomentumScrollEnd={e => {
-                                        const pg = Math.round(e.nativeEvent.contentOffset.x / pageWidth);
-                                        if (pg >= 0 && pg < pageCount) setEpPage(pg);
-                                    }}
-                                    style={{ marginTop: 7, width: pageWidth, height: EP_GRID_H }}
-                                >
-                                    {pages.map((list, pg) => (
-                                        <View
-                                            key={`page-${pg}`}
+                                        </View>
+                                    </View>
+                                ) : activeEp === null ? (
+                                    <View style={styles.inlineState}>
+                                        <ActivityIndicator color="rgba(255,255,255,0.82)" />
+                                    </View>
+                                ) : (
+                                    <DramaInlinePlayer
+                                        detail={shown}
+                                        source={source}
+                                        epIndex={activeEp}
+                                        onFullscreen={(idx, pos) =>
+                                            onPlay(shown, idx, source, pos)
+                                        }
+                                        onNextEpisode={() =>
+                                            selectEpisode(activeEp + 1)
+                                        }
+                                        onSwitchSource={() =>
+                                            void openSourceSheet()
+                                        }
+                                    />
+                                )}
+                            </View>
+
+                            <View style={{ flex: 1, paddingHorizontal: 18 }}>
+                                <View style={styles.detailTitleRow}>
+                                    <T
+                                        size={20}
+                                        weight="800"
+                                        color={p.ink}
+                                        numberOfLines={1}
+                                        adjustsFontSizeToFit
+                                        minimumFontScale={0.72}
+                                        style={{ flex: 1, lineHeight: 26 }}
+                                    >
+                                        {title}
+                                    </T>
+                                    <Pressable
+                                        onPress={toggleFavorite}
+                                        hitSlop={10}
+                                        style={styles.detailFavBtn}
+                                        accessibilityLabel={
+                                            favorite ? '取消收藏' : '收藏'
+                                        }
+                                    >
+                                        <Icon
+                                            name={
+                                                favorite ? 'heartFill' : 'heart'
+                                            }
+                                            size={23}
+                                            color={
+                                                favorite ? '#FF3B30' : p.muted
+                                            }
+                                            strokeWidth={2}
+                                        />
+                                    </Pressable>
+                                </View>
+                                {infoLine ? (
+                                    <View style={styles.detailInfoRow}>
+                                        <T
+                                            size={11}
+                                            color={p.muted}
+                                            numberOfLines={1}
+                                            adjustsFontSizeToFit
+                                            minimumFontScale={0.78}
+                                            style={{ flex: 1 }}
+                                        >
+                                            {infoLine}
+                                        </T>
+                                        <Pressable
+                                            onPress={() =>
+                                                void openSourceSheet()
+                                            }
+                                            hitSlop={6}
+                                            style={[
+                                                styles.detailSourceBtn,
+                                                {
+                                                    backgroundColor: p.surface2,
+                                                    borderColor:
+                                                        p.cardBorder ?? p.line,
+                                                },
+                                            ]}
+                                        >
+                                            <T
+                                                size={10.5}
+                                                weight="800"
+                                                color={p.ink2}
+                                            >
+                                                换源
+                                            </T>
+                                        </Pressable>
+                                    </View>
+                                ) : null}
+
+                                {detailReady ? (
+                                    <View style={styles.descRow}>
+                                        <T
+                                            size={12.5}
+                                            color={p.ink2}
+                                            style={{ flex: 1, lineHeight: 19 }}
+                                            numberOfLines={2}
+                                        >
+                                            {descText || '暂无简介'}
+                                        </T>
+                                        {descFoldable ? (
+                                            <Pressable
+                                                onPress={() =>
+                                                    setDescOpen(true)
+                                                }
+                                                hitSlop={8}
+                                                style={styles.descMore}
+                                            >
+                                                <T
+                                                    size={11.5}
+                                                    weight="800"
+                                                    color={p.ink2}
+                                                >
+                                                    展开
+                                                </T>
+                                            </Pressable>
+                                        ) : null}
+                                    </View>
+                                ) : null}
+
+                                {detailReady && total > 0 ? (
+                                    <View style={{ marginTop: 8, flex: 1 }}>
+                                        <View style={styles.epHead}>
+                                            <T
+                                                size={14}
+                                                weight="800"
+                                                color={p.ink}
+                                            >
+                                                选集
+                                            </T>
+                                            <T size={11} color={p.faint}>
+                                                共 {total} 集
+                                            </T>
+                                        </View>
+                                        <ScrollView
+                                            ref={rangeRef}
+                                            horizontal
+                                            showsHorizontalScrollIndicator={
+                                                false
+                                            }
                                             style={{
-                                                width: pageWidth,
-                                                height: EP_GRID_H,
-                                                flexDirection: 'row',
-                                                flexWrap: 'wrap',
-                                                alignContent: 'flex-start',
-                                                gap: EP_GAP,
+                                                marginTop: 5,
+                                                flexGrow: 0,
+                                            }}
+                                            contentContainerStyle={{
+                                                gap: 6,
+                                                alignItems: 'center',
                                             }}
                                         >
-                                            {list.map((ep, j) => {
-                                                const i = pg * EP_PAGE_SIZE + j;
-                                                const isActive = i === activeEp;
+                                            {pages.map((_, pg) => {
+                                                const start =
+                                                    pg * EP_PAGE_SIZE + 1;
+                                                const end = Math.min(
+                                                    total,
+                                                    (pg + 1) * EP_PAGE_SIZE,
+                                                );
+                                                const tabActive = pg === epPage;
                                                 return (
                                                     <Pressable
-                                                        key={`${ep.name}-${i}`}
-                                                        onPress={() => selectEpisode(i)}
+                                                        key={`range-${pg}`}
+                                                        onLayout={e => {
+                                                            rangeXRef.current[
+                                                                pg
+                                                            ] =
+                                                                e.nativeEvent.layout.x;
+                                                        }}
+                                                        onPress={() =>
+                                                            goPage(pg)
+                                                        }
                                                         style={[
-                                                            styles.epChipNew,
+                                                            styles.rangeTab,
                                                             {
-                                                                width: chipW,
-                                                                height: EP_CHIP_H,
-                                                                backgroundColor: isActive ? p.ink : p.card,
-                                                                borderColor: isActive ? p.ink : (p.cardBorder ?? p.line),
+                                                                backgroundColor:
+                                                                    tabActive
+                                                                        ? p.ink
+                                                                        : p.card,
+                                                                borderColor:
+                                                                    tabActive
+                                                                        ? p.ink
+                                                                        : p.cardBorder ??
+                                                                          p.line,
                                                             },
                                                         ]}
                                                     >
                                                         <T
-                                                            size={10.5}
-                                                            weight={isActive ? '800' : '600'}
-                                                            color={isActive ? p.bg : p.ink2}
-                                                            numberOfLines={1}
+                                                            size={11}
+                                                            weight={
+                                                                tabActive
+                                                                    ? '800'
+                                                                    : '600'
+                                                            }
+                                                            color={
+                                                                tabActive
+                                                                    ? p.bg
+                                                                    : p.ink2
+                                                            }
                                                         >
-                                                            {ep.name || `第 ${i + 1} 集`}
+                                                            {`${start}-${end}`}
                                                         </T>
                                                     </Pressable>
                                                 );
                                             })}
-                                        </View>
-                                    ))}
-                                </ScrollView>
+                                        </ScrollView>
+                                        <ScrollView
+                                            ref={pagerRef}
+                                            horizontal
+                                            pagingEnabled
+                                            scrollEnabled={pageCount > 1}
+                                            showsHorizontalScrollIndicator={
+                                                false
+                                            }
+                                            bounces={false}
+                                            onMomentumScrollEnd={e => {
+                                                const pg = Math.round(
+                                                    e.nativeEvent.contentOffset
+                                                        .x / pageWidth,
+                                                );
+                                                if (pg >= 0 && pg < pageCount)
+                                                    setEpPage(pg);
+                                            }}
+                                            style={{
+                                                marginTop: 7,
+                                                width: pageWidth,
+                                                height: EP_GRID_H,
+                                            }}
+                                        >
+                                            {pages.map((list, pg) => (
+                                                <View
+                                                    key={`page-${pg}`}
+                                                    style={{
+                                                        width: pageWidth,
+                                                        height: EP_GRID_H,
+                                                        flexDirection: 'row',
+                                                        flexWrap: 'wrap',
+                                                        alignContent:
+                                                            'flex-start',
+                                                        gap: EP_GAP,
+                                                    }}
+                                                >
+                                                    {list.map((ep, j) => {
+                                                        const i =
+                                                            pg * EP_PAGE_SIZE +
+                                                            j;
+                                                        const isActive =
+                                                            i === activeEp;
+                                                        return (
+                                                            <Pressable
+                                                                key={`${ep.name}-${i}`}
+                                                                onPress={() =>
+                                                                    selectEpisode(
+                                                                        i,
+                                                                    )
+                                                                }
+                                                                style={[
+                                                                    styles.epChipNew,
+                                                                    {
+                                                                        width: chipW,
+                                                                        height: EP_CHIP_H,
+                                                                        backgroundColor:
+                                                                            isActive
+                                                                                ? p.ink
+                                                                                : p.card,
+                                                                        borderColor:
+                                                                            isActive
+                                                                                ? p.ink
+                                                                                : p.cardBorder ??
+                                                                                  p.line,
+                                                                    },
+                                                                ]}
+                                                            >
+                                                                <T
+                                                                    size={10.5}
+                                                                    weight={
+                                                                        isActive
+                                                                            ? '800'
+                                                                            : '600'
+                                                                    }
+                                                                    color={
+                                                                        isActive
+                                                                            ? p.bg
+                                                                            : p.ink2
+                                                                    }
+                                                                    numberOfLines={
+                                                                        1
+                                                                    }
+                                                                >
+                                                                    {ep.name ||
+                                                                        `第 ${
+                                                                            i +
+                                                                            1
+                                                                        } 集`}
+                                                                </T>
+                                                            </Pressable>
+                                                        );
+                                                    })}
+                                                </View>
+                                            ))}
+                                        </ScrollView>
+                                    </View>
+                                ) : null}
                             </View>
-                        ) : null}
-                    </View>
 
-                    {/* 简介浮层：全文在浮层内部滚动，详情页本身固定一屏 */}
-                    <Modal
-                        visible={descOpen}
-                        transparent
-                        animationType="fade"
-                        onRequestClose={() => setDescOpen(false)}
-                    >
-                        <View style={[styles.descMask, { backgroundColor: p.scrim }]}>
-                            <Pressable style={StyleSheet.absoluteFill} onPress={() => setDescOpen(false)} />
-                            <View style={[styles.descCard, { backgroundColor: sheetBgOf(p), borderColor: p.cardBorder ?? p.line }]}>
-                                <View style={styles.descHead}>
-                                    <T size={16} weight="800" color={p.ink}>简介</T>
-                                    <RoundButton icon="close" size={32} onPress={() => setDescOpen(false)} />
+                            {/* 简介浮层：全文在浮层内部滚动，详情页本身固定一屏 */}
+                            <Modal
+                                visible={descOpen}
+                                transparent
+                                animationType="fade"
+                                onRequestClose={() => setDescOpen(false)}
+                            >
+                                <View
+                                    style={[
+                                        styles.descMask,
+                                        { backgroundColor: p.scrim },
+                                    ]}
+                                >
+                                    <Pressable
+                                        style={StyleSheet.absoluteFill}
+                                        onPress={() => setDescOpen(false)}
+                                    />
+                                    <View
+                                        style={[
+                                            styles.descCard,
+                                            {
+                                                backgroundColor: sheetBgOf(p),
+                                                borderColor:
+                                                    p.cardBorder ?? p.line,
+                                            },
+                                        ]}
+                                    >
+                                        <View style={styles.descHead}>
+                                            <T
+                                                size={16}
+                                                weight="800"
+                                                color={p.ink}
+                                            >
+                                                简介
+                                            </T>
+                                            <RoundButton
+                                                icon="close"
+                                                size={32}
+                                                onPress={() =>
+                                                    setDescOpen(false)
+                                                }
+                                            />
+                                        </View>
+                                        <ScrollView
+                                            showsVerticalScrollIndicator={false}
+                                            contentContainerStyle={{
+                                                paddingBottom: 6,
+                                            }}
+                                        >
+                                            <T
+                                                size={13.5}
+                                                color={p.ink2}
+                                                style={{ lineHeight: 22 }}
+                                            >
+                                                {descText}
+                                            </T>
+                                        </ScrollView>
+                                    </View>
                                 </View>
-                                <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 6 }}>
-                                    <T size={13.5} color={p.ink2} style={{ lineHeight: 22 }}>{descText}</T>
-                                </ScrollView>
-                            </View>
-                        </View>
-                    </Modal>
-                </SafeAreaView>
-                </View>
+                            </Modal>
+
+                            {/* 本剧换源：展示当前源 + 其他有同作品的源，按本剧测速标出最快并可一键切换 */}
+                            <DramaSourceSheet
+                                visible={srcSheetOpen}
+                                title="切换本剧源"
+                                hint="按本剧加载速度测速；切源会自动保留当前集和播放进度"
+                                entries={srcCandidates.map<DramaSourceSheetEntry>(
+                                    c => {
+                                        const speed = srcSpeeds[c.source.id];
+                                        return {
+                                            key: c.source.id,
+                                            source: c.source,
+                                            active: c.source.id === source?.id,
+                                            state: speed?.state ?? 'testing',
+                                            ms: speed?.ms,
+                                        };
+                                    },
+                                )}
+                                testingAll={
+                                    srcSearching ||
+                                    srcCandidates.some(
+                                        c =>
+                                            !srcSpeeds[c.source.id] ||
+                                            srcSpeeds[c.source.id]!.state ===
+                                                'testing',
+                                    )
+                                }
+                                onClose={() => {
+                                    srcSpeedSeq.current += 1;
+                                    setSrcSheetOpen(false);
+                                    setSrcSearching(false);
+                                }}
+                                onPick={pickDetailSource}
+                            />
+                        </SafeAreaView>
+                    </View>
                 </GestureHandlerRootView>
             ) : null}
         </Modal>
@@ -1726,6 +2940,12 @@ const styles = StyleSheet.create({
         marginTop: 14,
         marginBottom: 11,
     },
+    searchSectionHead: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        marginBottom: 10,
+    },
     liveDot: { width: 6, height: 6, borderRadius: 3 },
     carouselShade: {
         position: 'absolute',
@@ -1758,7 +2978,13 @@ const styles = StyleSheet.create({
         gap: 6,
     },
     dot: { height: 6, borderRadius: 3 },
-    grid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-start', columnGap: 10, rowGap: 14 },
+    grid: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        justifyContent: 'flex-start',
+        columnGap: 10,
+        rowGap: 14,
+    },
     videoCell: {},
     posterWrap: { borderRadius: 15, overflow: 'hidden', position: 'relative' },
     durBadge: {
@@ -1771,8 +2997,20 @@ const styles = StyleSheet.create({
         borderRadius: 7,
         backgroundColor: 'rgba(0,0,0,0.58)',
     },
-    errorCard: { alignItems: 'center', borderRadius: 22, borderWidth: 1, paddingVertical: 26, paddingHorizontal: 20 },
-    errorIcon: { width: 52, height: 52, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+    errorCard: {
+        alignItems: 'center',
+        borderRadius: 22,
+        borderWidth: 1,
+        paddingVertical: 26,
+        paddingHorizontal: 20,
+    },
+    errorIcon: {
+        width: 52,
+        height: 52,
+        borderRadius: 18,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
     retryBtn: { borderRadius: 999, paddingHorizontal: 16, paddingVertical: 8 },
     listFooter: { alignItems: 'center', paddingVertical: 18 },
     favList: { gap: 12 },
@@ -1785,8 +3023,19 @@ const styles = StyleSheet.create({
     favCover: { width: 88, height: 118, borderRadius: 14 },
     favBody: { flex: 1, marginLeft: 12, minHeight: 118 },
     favTitleRow: { flexDirection: 'row', alignItems: 'center' },
-    favHeart: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center', marginLeft: 4 },
-    favBottom: { flexDirection: 'row', alignItems: 'center', marginTop: 'auto', paddingTop: 4 },
+    favHeart: {
+        width: 28,
+        height: 28,
+        alignItems: 'center',
+        justifyContent: 'center',
+        marginLeft: 4,
+    },
+    favBottom: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginTop: 'auto',
+        paddingTop: 4,
+    },
     sourceDot: { width: 6, height: 6, borderRadius: 3, marginRight: 5 },
     pluginMask: {
         flex: 1,
@@ -1809,7 +3058,13 @@ const styles = StyleSheet.create({
         marginBottom: 12,
         paddingHorizontal: 2,
     },
-    pluginClose: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
+    pluginClose: {
+        width: 32,
+        height: 32,
+        borderRadius: 16,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
     pluginRow: {
         flexDirection: 'row',
         alignItems: 'center',
@@ -1817,10 +3072,26 @@ const styles = StyleSheet.create({
         paddingHorizontal: 11,
         paddingVertical: 9,
     },
-    pluginBadge: { width: 36, height: 36, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
-    pluginCheck: { width: 22, height: 22, borderRadius: 11, alignItems: 'center', justifyContent: 'center' },
+    pluginBadge: {
+        width: 36,
+        height: 36,
+        borderRadius: 12,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    pluginCheck: {
+        width: 22,
+        height: 22,
+        borderRadius: 11,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
     pluginRadio: { width: 22, height: 22, borderRadius: 11, borderWidth: 1.5 },
-    pluginDivider: { height: StyleSheet.hairlineWidth, marginVertical: 12, marginHorizontal: 4 },
+    pluginDivider: {
+        height: StyleSheet.hairlineWidth,
+        marginVertical: 12,
+        marginHorizontal: 4,
+    },
     pluginManage: {
         flexDirection: 'row',
         alignItems: 'center',
@@ -1839,7 +3110,12 @@ const styles = StyleSheet.create({
         aspectRatio: 16 / 9,
         overflow: 'hidden',
     },
-    inlineState: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 18 },
+    inlineState: {
+        flex: 1,
+        alignItems: 'center',
+        justifyContent: 'center',
+        paddingHorizontal: 18,
+    },
     detailTitleRow: {
         flexDirection: 'row',
         alignItems: 'center',
@@ -1852,9 +3128,31 @@ const styles = StyleSheet.create({
         alignItems: 'center',
         justifyContent: 'center',
     },
-    descRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 8, marginTop: 8, minHeight: 38 },
+    detailInfoRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        marginTop: 3,
+    },
+    detailSourceBtn: {
+        borderRadius: 999,
+        borderWidth: 1,
+        paddingHorizontal: 9,
+        paddingVertical: 3,
+    },
+    descRow: {
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        gap: 8,
+        marginTop: 8,
+        minHeight: 38,
+    },
     descMore: { paddingLeft: 4, paddingTop: 1 },
-    epHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+    epHead: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+    },
     rangeTab: {
         borderRadius: 999,
         borderWidth: 1,
@@ -1871,6 +3169,18 @@ const styles = StyleSheet.create({
         paddingHorizontal: 4,
     },
     descMask: { flex: 1, justifyContent: 'center', paddingHorizontal: 18 },
-    descCard: { maxHeight: '72%', borderRadius: 22, borderWidth: 1, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 10 },
-    descHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 },
+    descCard: {
+        maxHeight: '72%',
+        borderRadius: 22,
+        borderWidth: 1,
+        paddingHorizontal: 16,
+        paddingTop: 12,
+        paddingBottom: 10,
+    },
+    descHead: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        marginBottom: 6,
+    },
 });

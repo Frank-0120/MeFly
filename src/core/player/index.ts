@@ -215,6 +215,23 @@ export class Player implements IPlayer {
         }
     }
 
+    prefetchSources(items: MusicItem | MusicItem[]): void {
+        const list = toArray(items).slice(0, 3);
+        if (list.length === 0) return;
+        void this.setup().then(
+            () => {
+                const quality = this.#preferredQuality;
+                for (const item of list) {
+                    if (!item.platform || !item.id) continue;
+                    void this.#resolver
+                        .resolve(item, quality, { allowSimilarFallback: false })
+                        .catch(() => undefined);
+                }
+            },
+            () => undefined,
+        );
+    }
+
     async pause(): Promise<void> {
         await this.setup();
         return this.#slots.pause();

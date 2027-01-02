@@ -13,6 +13,10 @@ import { ChipRow } from '@/components/ui/ChipRow';
 import { ContentUnavailable } from '@/components/ui/ContentUnavailable';
 import { Tabs } from '@/components/ui/Tabs';
 import { useSearchablePlugins } from '@/core/plugin';
+import {
+    musicSourceName,
+    sortMusicSourcePlugins,
+} from '@/esenlei/musicSourceOrder';
 import { useLayoutClass } from '@/hooks/useLayoutClass';
 import { useT } from '@/i18n';
 
@@ -45,9 +49,17 @@ export function SearchResultsPane({ query }: { query: string }) {
     // 记来源 platform（稳定身份；hash 随更新变、下标随切类型失配）
     const [activeSourcePlatform, setActiveSourcePlatform] = useState<string>();
 
-    const sources = useSearchablePlugins(type);
+    const searchableSources = useSearchablePlugins(type);
+    const sources = useMemo(
+        () => sortMusicSourcePlugins(searchableSources),
+        [searchableSources],
+    );
     const routes = useMemo<SourceRoute[]>(
-        () => sources.map(p => ({ key: p.platform, title: p.platform })),
+        () =>
+            sources.map(p => ({
+                key: p.platform,
+                title: musicSourceName(p.platform),
+            })),
         [sources],
     );
     const sourceByPlatform = useMemo(

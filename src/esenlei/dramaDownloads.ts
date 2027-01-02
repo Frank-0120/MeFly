@@ -1,7 +1,7 @@
 /**
  * 追剧下载管理：本地任务持久化 + 串行下载。
  * - 普通 mp4 / B站单流：直接下载到本地文件
- * - CMS m3u8（未加密）：逐段下载并合并为一个 .ts 文件（ExoPlayer / 系统播放器均可播放）
+ * - CMS m3u8（明文或标准 AES-128 加密）：逐段下载、解密后合并为一个 .ts 文件
  * 任务记录保存在 SQLite（drama_downloads），重启应用后保留。
  */
 import {
@@ -18,6 +18,12 @@ import {
 
 import { fetchPlayUrl } from './bili';
 import { db, notifyDb } from './db';
+import {
+    decryptAes128SegmentBase64,
+    hexToBytes,
+    parseMediaPlaylist,
+    sequenceIv,
+} from './m3u8Aes';
 
 import type { DramaDetail, DramaEpisode } from './drama';
 import type { DramaSource } from './dramaSources';
@@ -46,19 +52,30 @@ const UA =
     'Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 
 function newId() {
-    return `dl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    return `dl_${Date.now().toString(36)}_${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
 }
 
 export function listDramaDownloads(): DramaDownload[] {
-    return db.getAllSync<DramaDownload>('SELECT * FROM drama_downloads ORDER BY created_at DESC');
+    return db.getAllSync<DramaDownload>(
+        'SELECT * FROM drama_downloads ORDER BY created_at DESC',
+    );
 }
 
 function updateTask(id: string, patch: Partial<DramaDownload>) {
     const keys = Object.keys(patch);
     if (!keys.length) return;
     const sets = keys.map(k => `${k} = ?`).join(', ');
-    const vals = keys.map(k => (patch as Record<string, unknown>)[k]) as (string | number | null)[];
-    db.runSync(`UPDATE drama_downloads SET ${sets}, updated_at = ? WHERE id = ?`, [...vals, Date.now(), id]);
+    const vals = keys.map(k => (patch as Record<string, unknown>)[k]) as (
+        | string
+        | number
+        | null
+    )[];
+    db.runSync(
+        `UPDATE drama_downloads SET ${sets}, updated_at = ? WHERE id = ?`,
+        [...vals, Date.now(), id],
+    );
 }
 
 let busy = false;
@@ -101,12 +118,19 @@ async function downloadDirect(task: DramaDownload, outPath: string) {
         toFile: outPath,
         headers: headersFor(task),
         begin: r => {
-            if (r.contentLength > 0) updateTask(task.id, { total_bytes: Math.round(r.contentLength) });
+            if (r.contentLength > 0)
+                updateTask(task.id, {
+                    total_bytes: Math.round(r.contentLength),
+                });
         },
         progress: r => {
             const total = r.contentLength > 0 ? r.contentLength : 1;
             const p = Math.min(0.99, Math.max(0, r.bytesWritten / total));
-            updateTask(task.id, { progress: p, downloaded_bytes: Math.round(r.bytesWritten), total_bytes: Math.round(total) });
+            updateTask(task.id, {
+                progress: p,
+                downloaded_bytes: Math.round(r.bytesWritten),
+                total_bytes: Math.round(total),
+            });
             tickNotify();
         },
     }).promise;
@@ -125,10 +149,30 @@ function resolveUrl(base: string, rel: string): string {
     }
 }
 
-async function fetchText(url: string, headers: Record<string, string>): Promise<string> {
+async function fetchText(
+    url: string,
+    headers: Record<string, string>,
+): Promise<string> {
     const res = await fetch(url, { headers });
     if (!res.ok) throw new Error(`读取播放列表失败（${res.status}）`);
     return res.text();
+}
+
+async function fetchAesKey(
+    uri: string,
+    headers: Record<string, string>,
+): Promise<number[]> {
+    let res: Response;
+    try {
+        res = await fetch(uri, { headers });
+    } catch {
+        throw new Error('读取解密密钥失败，请检查网络或换源');
+    }
+    if (!res.ok) throw new Error(`读取解密密钥失败（HTTP ${res.status}）`);
+    const buf = await res.arrayBuffer();
+    const bytes = Array.from(new Uint8Array(buf));
+    if (bytes.length !== 16) throw new Error('加密密钥长度不正确，暂不支持');
+    return bytes;
 }
 
 async function downloadM3u8(task: DramaDownload, outPath: string) {
@@ -136,9 +180,6 @@ async function downloadM3u8(task: DramaDownload, outPath: string) {
     let playlistUrl = task.url;
     let text = await fetchText(playlistUrl, headers);
     if (!text.includes('#EXTM3U')) throw new Error('播放地址不是 M3U8 列表');
-    if (/^#EXT-X-KEY:.*METHOD=(?!NONE)/m.test(text)) {
-        throw new Error('该视频使用了加密 M3U8，暂不支持离线下载');
-    }
     // 主列表：选择第一个子列表（通常为最高码率）
     if (text.includes('#EXT-X-STREAM-INF')) {
         const lines = text.split(/\r?\n/);
@@ -146,7 +187,9 @@ async function downloadM3u8(task: DramaDownload, outPath: string) {
         for (let i = 0; i < lines.length; i += 1) {
             const line = lines[i]?.trim() ?? '';
             if (line.startsWith('#EXT-X-STREAM-INF')) {
-                const next = lines.slice(i + 1).find(l => l.trim() && !l.trim().startsWith('#'));
+                const next = lines
+                    .slice(i + 1)
+                    .find(l => l.trim() && !l.trim().startsWith('#'));
                 if (next) {
                     picked = resolveUrl(playlistUrl, next);
                     break;
@@ -156,30 +199,48 @@ async function downloadM3u8(task: DramaDownload, outPath: string) {
         if (!picked) throw new Error('M3U8 主列表里没有可用的清晰度');
         playlistUrl = picked;
         text = await fetchText(playlistUrl, headers);
-        if (/^#EXT-X-KEY:.*METHOD=(?!NONE)/m.test(text)) {
-            throw new Error('该视频使用了加密 M3U8，暂不支持离线下载');
-        }
     }
-    const segments = text
-        .split(/\r?\n/)
-        .map(l => l.trim())
-        .filter(l => l && !l.startsWith('#'))
-        .map(l => resolveUrl(playlistUrl, l));
+    const { segments } = parseMediaPlaylist(text, playlistUrl);
     if (!segments.length) throw new Error('播放列表里没有分片');
     await ensureDir();
     const segTmp = `${CachesDirectoryPath}/mefly_dl_seg.tmp`;
+    const keyCache = new Map<string, number[]>();
     try {
         await writeFile(outPath, '', 'utf8').catch(() => undefined);
+        let downloadedBytes = 0;
         for (let i = 0; i < segments.length; i += 1) {
             const seg = segments[i]!;
-            const res = await downloadFile({ fromUrl: seg, toFile: segTmp, headers }).promise;
+            const res = await downloadFile({
+                fromUrl: seg.url,
+                toFile: segTmp,
+                headers,
+            }).promise;
             if (res.statusCode < 200 || res.statusCode >= 400) {
                 throw new Error(`分片下载失败（HTTP ${res.statusCode}）`);
             }
-            const b64 = await readFile(segTmp, 'base64');
+            let b64 = await readFile(segTmp, 'base64');
+            if (seg.keyUri) {
+                let key = keyCache.get(seg.keyUri);
+                if (!key) {
+                    key = await fetchAesKey(seg.keyUri, headers);
+                    keyCache.set(seg.keyUri, key);
+                }
+                const iv = seg.ivHex
+                    ? hexToBytes(seg.ivHex)
+                    : sequenceIv(seg.sequence);
+                try {
+                    b64 = decryptAes128SegmentBase64(b64, key, iv);
+                } catch (e) {
+                    throw e instanceof Error ? e : new Error('分片解密失败');
+                }
+            }
             await appendFile(outPath, b64, 'base64');
+            downloadedBytes += Number(res.bytesWritten) || 0;
             const p = Math.min(0.98, ((i + 1) / segments.length) * 0.98);
-            updateTask(task.id, { progress: p, downloaded_bytes: Number(res.bytesWritten) || 0 });
+            updateTask(task.id, {
+                progress: p,
+                downloaded_bytes: downloadedBytes,
+            });
             tickNotify();
         }
     } finally {
@@ -193,14 +254,26 @@ async function downloadM3u8(task: DramaDownload, outPath: string) {
 
 async function runTask(task: DramaDownload) {
     const ext = /\.m3u8(\?|$)/i.test(task.url) ? 'ts' : 'mp4';
-    const outPath = `${DIR}/${safeFileName(task.bvid || task.title)}_${safeFileName(task.episode_name)}_${task.id.slice(-5)}.${ext}`;
-    updateTask(task.id, { status: 'downloading', progress: 0, error: '', local_path: outPath });
+    const outPath = `${DIR}/${safeFileName(
+        task.bvid || task.title,
+    )}_${safeFileName(task.episode_name)}_${task.id.slice(-5)}.${ext}`;
+    updateTask(task.id, {
+        status: 'downloading',
+        progress: 0,
+        error: '',
+        local_path: outPath,
+    });
     tickNotify(true);
     try {
         if (ext === 'ts') await downloadM3u8(task, outPath);
         else await downloadDirect(task, outPath);
         const p = 1;
-        updateTask(task.id, { status: 'done', progress: p, local_path: outPath, error: '' });
+        updateTask(task.id, {
+            status: 'done',
+            progress: p,
+            local_path: outPath,
+            error: '',
+        });
     } catch (e) {
         // 失败时清掉半成品，避免误以为可离线播放
         try {
@@ -224,7 +297,9 @@ function pumpDownloads() {
         if (!recovered) {
             recovered = true;
             // 进程被杀时残留的 downloading 任务恢复为排队
-            db.runSync("UPDATE drama_downloads SET status = 'pending', progress = 0 WHERE status = 'downloading'");
+            db.runSync(
+                "UPDATE drama_downloads SET status = 'pending', progress = 0 WHERE status = 'downloading'",
+            );
         }
         const next = db.getFirstSync<DramaDownload>(
             "SELECT * FROM drama_downloads WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1",
@@ -241,7 +316,11 @@ function pumpDownloads() {
     }
 }
 
-export async function enqueueDramaDownload(detail: DramaDetail, source: DramaSource, epIndex: number): Promise<string> {
+export async function enqueueDramaDownload(
+    detail: DramaDetail,
+    source: DramaSource,
+    epIndex: number,
+): Promise<string> {
     const ep: DramaEpisode | undefined = detail.episodes[epIndex];
     if (!ep) throw new Error('没有这一集');
     let url = '';
@@ -254,9 +333,10 @@ export async function enqueueDramaDownload(detail: DramaDetail, source: DramaSou
         if (!ep.url) throw new Error('这一集没有下载地址');
         url = ep.url;
     }
-    const episodeName = detail.episodes.length <= 1 ? '正片' : `第${epIndex + 1}集`;
+    const episodeName =
+        detail.episodes.length <= 1 ? '正片' : `第${epIndex + 1}集`;
     const existing = db.getFirstSync<DramaDownload>(
-        'SELECT * FROM drama_downloads WHERE bvid = ? AND episode_name = ? AND status IN (\'pending\',\'downloading\',\'done\') LIMIT 1',
+        "SELECT * FROM drama_downloads WHERE bvid = ? AND episode_name = ? AND status IN ('pending','downloading','done') LIMIT 1",
         [detail.work.key, episodeName],
     );
     if (existing) {
@@ -268,7 +348,18 @@ export async function enqueueDramaDownload(detail: DramaDetail, source: DramaSou
     db.runSync(
         `INSERT INTO drama_downloads (id, bvid, title, episode_name, source_name, cover, url, headers_json, local_path, status, progress, total_bytes, downloaded_bytes, error, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'pending', 0, 0, 0, '', ?, ?)`,
-        [id, detail.work.key, detail.title, episodeName, source.name, detail.cover || '', url, JSON.stringify(headers), now, now],
+        [
+            id,
+            detail.work.key,
+            detail.title,
+            episodeName,
+            source.name,
+            detail.cover || '',
+            url,
+            JSON.stringify(headers),
+            now,
+            now,
+        ],
     );
     notifyDb();
     setTimeout(pumpDownloads, 60);
@@ -276,9 +367,13 @@ export async function enqueueDramaDownload(detail: DramaDetail, source: DramaSou
 }
 
 export async function removeDramaDownload(id: string) {
-    const task = db.getFirstSync<DramaDownload>('SELECT * FROM drama_downloads WHERE id = ?', [id]);
+    const task = db.getFirstSync<DramaDownload>(
+        'SELECT * FROM drama_downloads WHERE id = ?',
+        [id],
+    );
     if (!task) return;
-    if (task.status === 'downloading') throw new Error('正在下载，先等它完成或稍后再删');
+    if (task.status === 'downloading')
+        throw new Error('正在下载，先等它完成或稍后再删');
     if (task.local_path) {
         try {
             if (await exists(task.local_path)) await unlink(task.local_path);
@@ -291,7 +386,13 @@ export async function removeDramaDownload(id: string) {
 }
 
 export function retryDramaDownload(id: string) {
-    updateTask(id, { status: 'pending', progress: 0, error: '', local_path: '', downloaded_bytes: 0 });
+    updateTask(id, {
+        status: 'pending',
+        progress: 0,
+        error: '',
+        local_path: '',
+        downloaded_bytes: 0,
+    });
     notifyDb();
     setTimeout(pumpDownloads, 60);
 }

@@ -100,6 +100,11 @@ export interface IPlayer {
 
     /** 播放指定曲目（不在队列则先入队），或无参恢复当前；options 仅在传 item 时生效 */
     play(item?: MusicItem, options?: PlayOptions): Promise<void>;
+    /**
+     * 预解析音源（只填源缓存，不改队列 / 播放状态）：搜索结果出现后提前解析前几首，
+     * 点歌时直接命中缓存；失败静默忽略，播放时仍按原流程重试。
+     */
+    prefetchSources?(items: MusicItem | MusicItem[]): void;
     pause(): Promise<void>;
     /** 播放/暂停切换：由播放器按当前是否「播放意图已发出」裁决，调用方不必自己推断 */
     togglePlayback(): Promise<void>;

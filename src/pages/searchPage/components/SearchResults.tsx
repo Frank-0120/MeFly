@@ -53,9 +53,17 @@ export const SearchResults = memo(function SearchResultsView({
 
     // items 存 ref：handlePlay 仅依赖 clickBehavior 保持稳定，翻页追加时已有行不重渲染
     const itemsRef = useRef(items);
+    const prefetchedKeyRef = useRef('');
     useLayoutEffect(() => {
         itemsRef.current = items;
-    }, [items]);
+        if (type !== 'music' || items.length === 0) return;
+        const first = items[0] as MusicItem;
+        const key = mediaKey(first);
+        if (!key || key === prefetchedKeyRef.current) return;
+        prefetchedKeyRef.current = key;
+        // 列表刚出来就提前解析前 3 首，点歌时直接命中源缓存，少等那 1 秒
+        player.prefetchSources?.(items.slice(0, 3) as MusicItem[]);
+    }, [items, type]);
     const handlePlay = useCallback((item: MusicItem) => {
         // 仅 music 类型触发（renderItem 类型门控），此时 items 即 MusicItem[]
         // 换队列只用当前来源已加载的单曲，绝不混源；fire-and-forget，错误由 core/player onError 恢复

@@ -2,6 +2,7 @@ import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
 import { Text } from '@/components/ui/Text';
 import { borderWidth, layout, radius, space, useColors } from '@/design';
+import { musicSourceName } from '@/esenlei/musicSourceOrder';
 import { useT } from '@/i18n';
 
 import { SEARCH_TYPES } from '../lib/searchTypes';
@@ -96,7 +97,7 @@ export function SourceDirectory({
                                         }
                                         numberOfLines={1}
                                     >
-                                        {plugin.platform}
+                                        {musicSourceName(plugin.platform)}
                                     </Text>
                                     <Text
                                         size="xs"

@@ -1,5 +1,5 @@
 /** App 版本与关于页更新记录的单一事实来源（所有 UI 都从这里读版本号） */
-export const APP_VERSION = '3.8.2';
+export const APP_VERSION = '3.8.4';
 export const APP_VERSION_NAME = '第八版 · 体验修复';
 /** 界面显示的版本号统一带小写 v；APK 文件名与 versionName 仍使用不带 v 的 APP_VERSION */
 export const APP_VERSION_TAG = `v${APP_VERSION}`;
@@ -28,10 +28,24 @@ export type ReleaseNote = {
  */
 export const RELEASE_NOTES: ReleaseNote[] = [
     {
+        version: '3.8.4',
+        title: '第八版 · 体验修复',
+        date: '2027-01-02',
+        current: true,
+        highlight: '修复了视频加载卡顿的问题',
+    },
+    {
+        version: '3.8.3',
+        title: '第八版 · 流畅优化',
+        date: '2027-01-01',
+        current: false,
+        highlight: '解决了视频卡顿和加载缓慢的问题，追剧下载问题',
+    },
+    {
         version: '3.8.2',
         title: '第八版 · 体验修复',
         date: '2027-01-01',
-        current: true,
+        current: false,
         highlight: '修复了一些bug，优化看小说翻页与音乐推荐体验',
     },
     {
@@ -140,7 +154,8 @@ export const RELEASE_NOTES: ReleaseNote[] = [
         version: '3.5.0',
         title: '第五版 · 全入口界面统一',
         date: '2026-12-27',
-        highlight: '首页入口与底部导航入口统一新版界面，笔记全面返工，书影胶囊、相册四列与追剧体验补齐。',
+        highlight:
+            '首页入口与底部导航入口统一新版界面，笔记全面返工，书影胶囊、相册四列与追剧体验补齐。',
         sections: [
             {
                 label: '新增',
@@ -195,7 +210,9 @@ export const RELEASE_NOTES: ReleaseNote[] = [
         sections: [
             {
                 label: '新增',
-                items: ['追剧详情页支持内嵌自动播放、历史进度续播和小窗一键全屏。'],
+                items: [
+                    '追剧详情页支持内嵌自动播放、历史进度续播和小窗一键全屏。',
+                ],
             },
             {
                 label: '变更',
@@ -335,6 +352,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
         version: '1.0.1',
         title: '第一版 · 小版本',
         date: '2026-12-24',
-        highlight: 'MeFly第一版问世，出人意料的是还不赖，所以有信心继续迭代了。',
+        highlight:
+            'MeFly第一版问世，出人意料的是还不赖，所以有信心继续迭代了。',
     },
 ];
